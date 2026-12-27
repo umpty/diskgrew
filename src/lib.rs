@@ -3,13 +3,17 @@
 #![deny(unsafe_code)]
 
 pub mod cli;
+mod compare;
 mod estimate;
 mod json;
+mod look;
 mod place;
 mod progress;
 mod report;
 mod rows;
 mod scan;
+mod snapshot;
+mod store;
 mod system;
 mod text;
 mod tree;

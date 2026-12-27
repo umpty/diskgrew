@@ -5,8 +5,10 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use rustix::fs::{AtFlags, statat};
+
 use crate::system::{self, Disk};
-use crate::tree::join;
+use crate::tree::{Birth, join};
 
 /// On macOS the system and the files of its users are two volumes that look like
 /// one. `/` is the first of them, which cannot grow.
@@ -43,6 +45,24 @@ impl Place {
 
     pub(crate) fn path(&self) -> &[u8] {
         self.path.as_os_str().as_bytes()
+    }
+
+    /// Whether the examined directory is the one that is described.
+    pub(crate) fn is_same(&self, inode: u64, birth: Birth) -> bool {
+        let is_same = |stat: rustix::fs::Stat| stat.st_ino == inode;
+        rustix::fs::fstat(&self.directory).is_ok_and(is_same)
+            && Birth::from(self.disk.birth(self.directory.as_fd())) == birth
+    }
+
+    /// Whether there is a file at a path below it now.
+    pub(crate) fn has_file(&self, below: &[u8]) -> bool {
+        let (directory, name) = match below.iter().rposition(|&byte| byte == b'/') {
+            Some(end) => (&below[..end], &below[end + 1..]),
+            None => (&b""[..], below),
+        };
+        let directory = system::open_below(&self.directory, directory);
+        let flags = AtFlags::SYMLINK_NOFOLLOW;
+        directory.is_ok_and(|directory| statat(directory, name, flags).is_ok())
     }
 
     /// The full path of what is at `below`, with the name that people use.

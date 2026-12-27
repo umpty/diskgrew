@@ -38,7 +38,8 @@ Rust: one binary for people without a toolchain, millions of files on all cores,
 
 ## Scope
 
-- `diskgrew [path]` shows where new and changed files are since a moment, by default a week ago.
+- `diskgrew [path]` shows what grew since a moment, by default a week ago: from the times of the files when nothing was recorded, and compared with a snapshot when there is one.
+- Each run saves a snapshot and removes the ones that are no longer needed. `diskgrew list` lists them.
 - Text for people, JSON for programs.
 
 ## Non goals
@@ -51,6 +52,8 @@ Rust: one binary for people without a toolchain, millions of files on all cores,
 ## Updates
 
 One command installs and updates it on Linux and macOS, with the umpty installer or Homebrew.
+
+Snapshots are stored per user in the state directory of the platform. Each file starts with the version of its format. A version that is newer than the program is left alone and named. When the format changes, the program keeps reading the older ones, because a snapshot cannot be made again. A file of every version is kept with the tests.
 
 ## Budgets
 
@@ -68,6 +71,8 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 | Directory entries | Symbolic links are never followed below the path. No file is opened. A directory is opened relative to the examined one and checked against the device and inode that were seen, so one that is swapped is left out. Mounts are not entered. Content in the cloud is not downloaded |
 | File names | Any bytes. Escaped in text for people, exact in JSON |
 | File times | They are set by programs. Each source is only used for what it proves, see Choices |
+| Snapshots | Only the owner can read them (mode 0600 in a directory with 0700), because they hold names of files. The compression has a checksum. Every number is checked against its range, lengths are limited, and nothing is reserved before it is read. A damaged one is named and not used |
+| `HOME`, `XDG_STATE_HOME` | Relative paths are ignored. Root does not write in a directory of somebody else, which `sudo` can leave in place |
 | The list of mounts | Written by the kernel, read as bytes. A line that makes no sense is skipped |
 
 ## Choices
@@ -77,6 +82,12 @@ One command installs and updates it on Linux and macOS, with the umpty installer
 - **Every mount below the path is left out**, also a second mount of the same disk, so nothing counts twice.
 - **`/` on macOS** is the volume with the files of the users. The volume of the system is sealed and cannot grow.
 - **Rows.** The largest place is divided as long as one part explains nearly all of it, or a few parts most of it. Everything that has no row is in the sum of the other places, so the rows always add up to the total.
+
+- **What a snapshot holds.** Every directory, with the sum of its small files, and each file from 1 MB by itself. So a small file that moves alone shows as growth of one directory and loss of another.
+- **Moves.** Files and directories are recognised by inode and birth, so what only moved does not count, and neither does a copy of a tree that is made of hard links.
+- **Which snapshot.** The closest one to the moment that is asked for, when it is off by at most a quarter of the time since then. The answer always names the moment that was really used. Otherwise an estimate for the asked moment is worth more than an exact answer to another question, and the snapshot that there is, is named.
+- **What is kept.** The last three of a path, the last one of each of 30 days, and at most 1 GB in total. A snapshot is not saved when it would take more than a tenth of the free space.
+- **A snapshot that could not be saved** gives exit code 3. The answer was given, but a schedule that fills no snapshots has to be noticed.
 
 ## Deviations
 

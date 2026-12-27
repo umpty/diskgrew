@@ -110,9 +110,35 @@ impl Tree {
         Run::from(self.command(arguments).output().unwrap())
     }
 
-    /// What `--json` says about the examined directory, after a success.
+    /// The snapshots, from the oldest on.
+    pub(crate) fn snapshots(&self) -> Vec<PathBuf> {
+        let entries = fs::read_dir(self.state());
+        let files = entries
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path());
+        let mut files: Vec<PathBuf> = files.collect();
+        files.sort();
+        files
+    }
+
+    pub(crate) fn state(&self) -> PathBuf {
+        self.0.path().join("state/diskgrew")
+    }
+
+    /// Saves a snapshot, and says nothing.
+    pub(crate) fn save(&self) {
+        let run = self.run(&["--quiet", "."]);
+        assert_eq!(
+            (run.code, run.stdout.as_str(), run.stderr.as_str()),
+            (Some(0), "", "")
+        );
+    }
+
+    /// What `--json` says about the examined directory, after a success. Saves
+    /// nothing.
     pub(crate) fn json(&self, arguments: &[&str]) -> Value {
-        let run = self.run(&[&["--json", "."], arguments].concat());
+        let run = self.run(&[&["--json", "--no-save", "."], arguments].concat());
         assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""));
         serde_json::from_str(&run.stdout).unwrap()
     }

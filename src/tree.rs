@@ -52,6 +52,23 @@ impl IteratorSum for Sum {
     }
 }
 
+/// Tells apart two files that got the same inode one after the other. It is made
+/// from the time of birth, and zero when that is not known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Birth(pub(crate) u32);
+
+impl From<Option<Moment>> for Birth {
+    fn from(born: Option<Moment>) -> Self {
+        let Some(born) = born else {
+            return Self(0);
+        };
+        // The multiplier of Knuth spreads every bit of the time over the result.
+        let spread = born.cast_unsigned().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let [.., a, b, c, d] = (spread >> 32).to_be_bytes();
+        Self(u32::from_be_bytes([a, b, c, d]).max(1))
+    }
+}
+
 /// Whether the content of a directory is known.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum State {
@@ -70,7 +87,7 @@ pub(crate) struct Directory {
     pub(crate) parent: Index,
     pub(crate) name: Box<[u8]>,
     pub(crate) inode: u64,
-    pub(crate) born: Option<Moment>,
+    pub(crate) birth: Birth,
     /// What the directory itself takes.
     pub(crate) own: u64,
     /// Files that are not large and have one name.
@@ -84,8 +101,10 @@ pub(crate) struct File {
     pub(crate) directory: Index,
     pub(crate) name: Box<[u8]>,
     pub(crate) inode: u64,
-    pub(crate) born: Option<Moment>,
+    pub(crate) birth: Birth,
     pub(crate) bytes: u64,
+    /// Whether it has names that are not kept here.
+    pub(crate) has_more_names: bool,
 }
 
 /// A file with several names that is not large.
@@ -110,6 +129,20 @@ impl Tree {
             let directory = &self.directories[index as usize];
             (directory.parent, &directory.name)
         })
+    }
+
+    /// What everything takes, in bytes.
+    pub(crate) fn total(&self) -> u64 {
+        let directories = self
+            .directories
+            .iter()
+            .map(|directory| directory.own.saturating_add(directory.small.bytes));
+        let files = self.files.iter().map(|file| file.bytes);
+        let links = self.links.iter().map(|link| link.bytes);
+        directories
+            .chain(files)
+            .chain(links)
+            .fold(0, u64::saturating_add)
     }
 }
 

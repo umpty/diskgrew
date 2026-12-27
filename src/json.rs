@@ -5,9 +5,12 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
+use crate::compare::Past;
 use crate::place::Place;
-use crate::report::{Report, reason};
+use crate::report::{self, Estimate, Exact, ExactRows, Report, reason};
 use crate::rows::Rows;
+use crate::store::Saved;
+use crate::system;
 use crate::tree::{Moment, Sum};
 use crate::when::timestamp;
 
@@ -19,12 +22,28 @@ struct Json {
     since: String,
     basis: &'static str,
     disk: Disk,
-    new: Section,
-    changed: Section,
-    births_known: bool,
-    renamed: Files,
+    #[serde(flatten)]
+    answer: Answer,
     unreadable: Vec<Unreadable>,
     other_disks: Vec<Path>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Answer {
+    Estimate {
+        new: Section<EstimatedRow>,
+        changed: Section<EstimatedRow>,
+        births_known: bool,
+        renamed: Files,
+    },
+    Exact {
+        disk_then: Space,
+        grew: Section<ExactRow>,
+        shrank: Section<ExactRow>,
+        moved: Vec<Moved>,
+        unknown: Vec<Path>,
+    },
 }
 
 /// `path_hex` holds the exact bytes when they are not UTF-8, and `path` is then
@@ -38,10 +57,16 @@ struct Path {
 
 #[derive(Serialize)]
 struct Disk {
+    #[serde(flatten)]
+    space: Space,
+    whole: bool,
+}
+
+#[derive(Serialize)]
+struct Space {
     size: u64,
     free: u64,
     used: u64,
-    whole: bool,
 }
 
 #[derive(Serialize)]
@@ -51,20 +76,62 @@ struct Files {
 }
 
 #[derive(Serialize)]
-struct Section {
+struct Section<Row> {
     #[serde(flatten)]
-    total: Files,
+    total: Total,
     rows: Vec<Row>,
-    elsewhere: Files,
+    elsewhere: Total,
 }
 
 #[derive(Serialize)]
-struct Row {
+struct Total {
+    bytes: u64,
+    /// Only an estimate counts files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct EstimatedRow {
     #[serde(flatten)]
     path: Path,
     #[serde(flatten)]
     sum: Files,
     rest: bool,
+}
+
+#[derive(Serialize)]
+struct ExactRow {
+    #[serde(flatten)]
+    path: Path,
+    bytes: u64,
+    rest: bool,
+    then: Option<u64>,
+    now: Option<u64>,
+    new: bool,
+    gone: bool,
+}
+
+#[derive(Serialize)]
+struct Moved {
+    from: Path,
+    to: Path,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct Snapshots {
+    snapshots: Vec<Snapshot>,
+}
+
+#[derive(Serialize)]
+struct Snapshot {
+    #[serde(flatten)]
+    path: Path,
+    at: String,
+    files: u64,
+    free: u64,
+    bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -98,35 +165,57 @@ impl From<&[u8]> for Path {
     }
 }
 
-pub(crate) fn write(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
+impl From<system::Space> for Space {
+    fn from(space: system::Space) -> Self {
+        let system::Space { size, free, used } = space;
+        Self { size, free, used }
+    }
+}
+
+pub(crate) fn report(report: &Report<'_>, out: &mut impl Write) -> io::Result<()> {
     let place = report.place;
-    let estimate = &report.estimate;
+    let (basis, answer) = match &report.answer {
+        report::Answer::Estimate(estimate) => ("file_times", estimated(place, estimate)),
+        report::Answer::Exact(exact) => ("snapshot", compared(place, exact)),
+    };
+    let unreadable = report.problems.iter().map(|problem| Unreadable {
+        path: full(place, &problem.path),
+        reason: reason(problem),
+    });
     let json = Json {
         path: place.path().into(),
         at: time(report.now),
         since: time(report.since),
-        basis: "file_times",
+        basis,
         disk: Disk {
-            size: report.space.size,
-            free: report.space.free,
-            used: report.space.used,
+            space: report.space.into(),
             whole: place.disk.is_whole(),
         },
-        new: section(place, &estimate.new),
-        changed: section(place, &estimate.changed),
-        births_known: estimate.has_births,
-        renamed: estimate.renamed.into(),
-        unreadable: report
-            .problems
-            .iter()
-            .map(|problem| Unreadable {
-                path: full(place, &problem.path),
-                reason: reason(problem),
-            })
-            .collect(),
+        answer,
+        unreadable: unreadable.collect(),
         other_disks: report.others.iter().map(|path| full(place, path)).collect(),
     };
-    serde_json::to_writer(&mut *out, &json)?;
+    line(&json, out)
+}
+
+pub(crate) fn snapshots(saved: &[Saved], out: &mut impl Write) -> io::Result<()> {
+    let snapshots = saved.iter().map(|saved| Snapshot {
+        path: saved.header.path[..].into(),
+        at: time(saved.header.at),
+        files: saved.header.files,
+        free: saved.header.space.free,
+        bytes: saved.bytes,
+    });
+    line(
+        &Snapshots {
+            snapshots: snapshots.collect(),
+        },
+        out,
+    )
+}
+
+fn line(json: &impl Serialize, out: &mut impl Write) -> io::Result<()> {
+    serde_json::to_writer(&mut *out, json)?;
     out.write_all(b"\n")
 }
 
@@ -138,18 +227,71 @@ fn full(place: &Place, below: &[u8]) -> Path {
     place.full(below)[..].into()
 }
 
-fn section(place: &Place, rows: &Rows) -> Section {
-    Section {
-        total: rows.total.into(),
-        rows: rows
-            .shown
-            .iter()
-            .map(|row| Row {
+fn estimated(place: &Place, estimate: &Estimate) -> Answer {
+    let total = |sum: Sum| Total {
+        bytes: sum.bytes,
+        files: Some(sum.files),
+    };
+    let section = |rows: &Rows| {
+        let shown = rows.shown.iter().map(|row| EstimatedRow {
+            path: full(place, &row.path),
+            sum: row.sum.into(),
+            rest: row.is_rest,
+        });
+        Section {
+            total: total(rows.total),
+            rows: shown.collect(),
+            elsewhere: total(rows.elsewhere),
+        }
+    };
+    Answer::Estimate {
+        new: section(&estimate.new),
+        changed: section(&estimate.changed),
+        births_known: estimate.has_births,
+        renamed: estimate.renamed.into(),
+    }
+}
+
+fn compared(place: &Place, exact: &Exact) -> Answer {
+    let total = |sum: Sum| Total {
+        bytes: sum.bytes,
+        files: None,
+    };
+    let section = |ExactRows { rows, past }: &ExactRows| {
+        let shown = rows.shown.iter().zip(past).map(|(row, &past)| {
+            let (then, now) = match past {
+                Past::New(now) => (Some(0), Some(now)),
+                Past::Gone(then) => (Some(then), Some(0)),
+                Past::Changed(change) => (Some(change.then), Some(change.now)),
+                Past::WasSmall(now) => (None, Some(now)),
+                Past::IsSmall(then) => (Some(then), None),
+            };
+            ExactRow {
                 path: full(place, &row.path),
-                sum: row.sum.into(),
+                bytes: row.sum.bytes,
                 rest: row.is_rest,
-            })
-            .collect(),
-        elsewhere: rows.elsewhere.into(),
+                then,
+                now,
+                new: matches!(past, Past::New(_)),
+                gone: matches!(past, Past::Gone(_)),
+            }
+        });
+        Section {
+            total: total(rows.total),
+            rows: shown.collect(),
+            elsewhere: total(rows.elsewhere),
+        }
+    };
+    let moved = exact.moved.iter().map(|moved| Moved {
+        from: full(place, &moved.from),
+        to: full(place, &moved.to),
+        bytes: moved.bytes,
+    });
+    Answer::Exact {
+        disk_then: exact.then.into(),
+        grew: section(&exact.grew),
+        shrank: section(&exact.shrank),
+        moved: moved.collect(),
+        unknown: exact.unknown.iter().map(|path| full(place, path)).collect(),
     }
 }

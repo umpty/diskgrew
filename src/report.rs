@@ -3,15 +3,14 @@
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
-use jiff::tz::TimeZone;
-
+use crate::compare::{Moved, Past};
 use crate::place::Place;
-use crate::rows::Rows;
+use crate::rows::{Row, Rows};
 use crate::scan::{Problem, Reason};
 use crate::system::Space;
 use crate::text::{count, escape, size};
-use crate::tree::{Moment, Sum};
-use crate::when::local;
+use crate::tree::{LARGE, Moment, Sum};
+use crate::when::{local, local_exact};
 
 /// How many paths a line names before it counts the rest.
 const NAMED: usize = 3;
@@ -23,6 +22,32 @@ pub(crate) struct Estimate {
     pub(crate) renamed: Sum,
     /// Whether files that are new can be told from files that changed.
     pub(crate) has_births: bool,
+    /// The one that is closest to the moment that is asked about.
+    pub(crate) snapshot: Option<Moment>,
+}
+
+/// The answer when there is a snapshot.
+pub(crate) struct Exact {
+    /// The space of then.
+    pub(crate) then: Space,
+    pub(crate) grew: ExactRows,
+    pub(crate) shrank: ExactRows,
+    pub(crate) moved: Vec<Moved>,
+    /// How many of the moved ones are named.
+    pub(crate) named: usize,
+    /// Directories that could be read only then or only now.
+    pub(crate) unknown: Vec<Vec<u8>>,
+}
+
+pub(crate) struct ExactRows {
+    pub(crate) rows: Rows,
+    /// For each row that is shown.
+    pub(crate) past: Vec<Past>,
+}
+
+pub(crate) enum Answer {
+    Estimate(Estimate),
+    Exact(Exact),
 }
 
 pub(crate) struct Report<'a> {
@@ -31,34 +56,75 @@ pub(crate) struct Report<'a> {
     pub(crate) now: Moment,
     /// The moment that is compared with.
     pub(crate) since: Moment,
-    pub(crate) estimate: Estimate,
+    pub(crate) answer: Answer,
     pub(crate) problems: &'a [Problem],
     /// Places below the path where another disk is mounted.
     pub(crate) others: Vec<&'a [u8]>,
 }
 
 impl Report<'_> {
+    /// Whether everything that was asked for was seen.
+    pub(crate) fn is_complete(&self) -> bool {
+        self.problems.is_empty() && self.unknown().is_empty()
+    }
+
+    fn unknown(&self) -> &[Vec<u8>] {
+        match &self.answer {
+            Answer::Exact(exact) => &exact.unknown,
+            Answer::Estimate(_) => &[],
+        }
+    }
+
     pub(crate) fn text(&self, out: &mut impl Write) -> io::Result<()> {
         let Space {
             size: whole, free, ..
         } = self.space;
         let path = escape(self.place.path());
-        writeln!(out, "{path}  {} free of {}", size(free), size(whole))?;
+        write!(out, "{path}  {} free of {}", size(free), size(whole))?;
+        match &self.answer {
+            Answer::Estimate(estimate) => self.estimate(out, estimate)?,
+            Answer::Exact(exact) => self.exact(out, exact)?,
+        }
+        if let Some(line) = self.unreadable() {
+            writeln!(out, "\n{line}")?;
+        }
+        if let Some(line) = self.uncompared() {
+            writeln!(out, "\n{line}")?;
+        }
+        if !self.others.is_empty() {
+            writeln!(
+                out,
+                "\nOther disks, not counted: {}",
+                self.names(&self.others)
+            )?;
+        }
+        Ok(())
+    }
+
+    fn estimate(&self, out: &mut impl Write, estimate: &Estimate) -> io::Result<()> {
         let Estimate {
             new,
             changed,
             renamed,
             has_births,
-        } = &self.estimate;
+            snapshot,
+        } = estimate;
         writeln!(
             out,
-            "Since {}, estimated from the times of the files. A file that was replaced\n\
+            "\nSince {}, estimated from the times of the files. A file that was replaced\n\
              counts as new, and what was deleted is not known.",
-            local(self.since, &TimeZone::system())
+            local(self.since)
         )?;
+        if let Some(snapshot) = snapshot {
+            let moment = local_exact(*snapshot);
+            writeln!(
+                out,
+                "There is a snapshot to compare with: --since \"{moment}\""
+            )?;
+        }
         if *has_births || new.total.bytes > 0 {
             writeln!(out, "\nNew files, {}", size(new.total.bytes))?;
-            self.rows(out, new, "+")?;
+            self.estimated_rows(out, new, "+")?;
         }
         let title = if *has_births {
             "Changed files"
@@ -70,7 +136,7 @@ impl Report<'_> {
             "\n{title}, grew by at most {}",
             size(changed.total.bytes)
         )?;
-        self.rows(out, changed, "")?;
+        self.estimated_rows(out, changed, "")?;
         if renamed.files > 0 {
             writeln!(
                 out,
@@ -79,61 +145,129 @@ impl Report<'_> {
                 count(renamed.files, "file", "files")
             )?;
         }
-        self.gaps(out)
-    }
-
-    fn rows(&self, out: &mut impl Write, rows: &Rows, sign: &str) -> io::Result<()> {
-        let line = |sum: Sum, place: &str| {
-            let files = match sum.files {
-                0 => String::new(),
-                files => count(files, "file", "files"),
-            };
-            [
-                format!("{sign}{}", size(sum.bytes)),
-                files,
-                place.to_owned(),
-            ]
-        };
-        let mut lines: Vec<[String; 3]> = Vec::new();
-        for row in &rows.shown {
-            let mut place = escape(&self.place.full(&row.path));
-            if row.is_rest {
-                place.push_str("  (the rest of it)");
-            }
-            lines.push(line(row.sum, &place));
-        }
-        if rows.elsewhere.bytes > 0 {
-            lines.push(line(rows.elsewhere, "in other places"));
-        }
-        table(out, &lines)
-    }
-
-    /// Names what was not looked at.
-    fn gaps(&self, out: &mut impl Write) -> io::Result<()> {
-        if !self.problems.is_empty() {
-            let paths: Vec<&[u8]> = self
-                .problems
-                .iter()
-                .map(|problem| &problem.path[..])
-                .collect();
-            let directories = count(paths.len() as u64, "directory", "directories");
-            writeln!(
-                out,
-                "\nCould not read {directories}: {}",
-                self.named(&paths)
-            )?;
-        }
-        if !self.others.is_empty() {
-            writeln!(
-                out,
-                "\nOther disks, not counted: {}",
-                self.named(&self.others)
-            )?;
-        }
         Ok(())
     }
 
-    fn named(&self, paths: &[&[u8]]) -> String {
+    fn estimated_rows(&self, out: &mut impl Write, rows: &Rows, sign: &str) -> io::Result<()> {
+        let files = |sum: Sum| match sum.files {
+            0 => String::new(),
+            files => count(files, "file", "files"),
+        };
+        let mut lines = Vec::new();
+        for row in &rows.shown {
+            lines.push([size(row.sum.bytes), files(row.sum), self.name(row)]);
+        }
+        if rows.elsewhere.bytes > 0 {
+            let elsewhere = rows.elsewhere;
+            lines.push([
+                size(elsewhere.bytes),
+                files(elsewhere),
+                ELSEWHERE.to_owned(),
+            ]);
+        }
+        table(out, sign, &lines)
+    }
+
+    fn exact(&self, out: &mut impl Write, exact: &Exact) -> io::Result<()> {
+        let (then, now) = (exact.then.free, self.space.free);
+        let difference = size(then.abs_diff(now));
+        let since = local(self.since);
+        match then.cmp(&now) {
+            std::cmp::Ordering::Less => writeln!(out, ", {difference} more than then")?,
+            std::cmp::Ordering::Equal => writeln!(out, ", the same as then")?,
+            std::cmp::Ordering::Greater => writeln!(out, ", {difference} less than then")?,
+        }
+        writeln!(
+            out,
+            "Since {since}, compared with the snapshot of that moment."
+        )?;
+        for (title, sign, ExactRows { rows, past }) in
+            [("Grew", "+", &exact.grew), ("Shrank", "-", &exact.shrank)]
+        {
+            writeln!(out, "\n{title}, {}", size(rows.total.bytes))?;
+            let mut lines = Vec::new();
+            for (row, past) in rows.shown.iter().zip(past) {
+                let past = if row.is_rest {
+                    String::new()
+                } else {
+                    history(*past)
+                };
+                lines.push([size(row.sum.bytes), past, self.name(row)]);
+            }
+            if rows.elsewhere.bytes > 0 {
+                lines.push([
+                    size(rows.elsewhere.bytes),
+                    String::new(),
+                    ELSEWHERE.to_owned(),
+                ]);
+            }
+            table(out, sign, &lines)?;
+        }
+        self.moved(out, exact)
+    }
+
+    fn moved(&self, out: &mut impl Write, exact: &Exact) -> io::Result<()> {
+        let large = exact.moved.iter().filter(|moved| moved.bytes >= LARGE);
+        let lines: Vec<_> = large
+            .take(exact.named)
+            .map(|moved| {
+                let [from, to] =
+                    [&moved.from, &moved.to].map(|path| escape(&self.place.full(path)));
+                [size(moved.bytes), format!("{from} -> {to}")]
+            })
+            .collect();
+        if lines.is_empty() {
+            return Ok(());
+        }
+        writeln!(out, "\nMoved, and not counted")?;
+        table(out, "", &lines)?;
+        match exact.moved.len() - lines.len() {
+            0 => Ok(()),
+            more => writeln!(
+                out,
+                "  and {} that take less",
+                count(more as u64, "other", "others")
+            ),
+        }
+    }
+
+    fn name(&self, row: &Row) -> String {
+        let mut name = escape(&self.place.full(&row.path));
+        if row.is_rest {
+            name.push_str("  (the rest of it)");
+        }
+        name
+    }
+
+    /// What was not seen, for when nothing else is written.
+    pub(crate) fn gaps_in_one_line(&self) -> String {
+        let lines = [self.unreadable(), self.uncompared()];
+        lines.into_iter().flatten().collect::<Vec<_>>().join(". ")
+    }
+
+    fn unreadable(&self) -> Option<String> {
+        let paths: Vec<&[u8]> = self
+            .problems
+            .iter()
+            .map(|problem| &problem.path[..])
+            .collect();
+        self.about(&paths, "Could not read")
+    }
+
+    fn uncompared(&self) -> Option<String> {
+        let paths: Vec<&[u8]> = self.unknown().iter().map(|path| &path[..]).collect();
+        self.about(
+            &paths,
+            "Not counted, because it could be read only then or only now:",
+        )
+    }
+
+    fn about(&self, paths: &[&[u8]], what: &str) -> Option<String> {
+        let number = count(paths.len() as u64, "directory", "directories");
+        (!paths.is_empty()).then(|| format!("{what} {number}: {}", self.names(paths)))
+    }
+
+    fn names(&self, paths: &[&[u8]]) -> String {
         let names = paths
             .iter()
             .take(NAMED)
@@ -146,9 +280,24 @@ impl Report<'_> {
     }
 }
 
-/// Writes lines with the first two columns to the right and the last to the
-/// left.
-fn table(out: &mut impl Write, lines: &[[String; 3]]) -> io::Result<()> {
+const ELSEWHERE: &str = "in other places";
+
+fn history(past: Past) -> String {
+    match past {
+        Past::New(_) => "new".to_owned(),
+        Past::Gone(_) => "gone".to_owned(),
+        Past::Changed(change) => format!("{} -> {}", size(change.then), size(change.now)),
+        Past::WasSmall(now) => format!("under {} -> {}", size(LARGE), size(now)),
+        Past::IsSmall(then) => format!("{} -> under {}", size(then), size(LARGE)),
+    }
+}
+
+/// Writes lines with every column to the right, and the last one to the left.
+pub(crate) fn table<const COLUMNS: usize>(
+    out: &mut impl Write,
+    sign: &str,
+    lines: &[[String; COLUMNS]],
+) -> io::Result<()> {
     let width = |column: usize| {
         lines
             .iter()
@@ -156,9 +305,21 @@ fn table(out: &mut impl Write, lines: &[[String; 3]]) -> io::Result<()> {
             .max()
             .unwrap_or(0)
     };
-    let (first, second) = (width(0), width(1));
-    for [one, two, three] in lines {
-        writeln!(out, "  {one:>first$}  {two:>second$}  {three}")?;
+    for line in lines {
+        write!(out, " ")?;
+        for (column, cell) in line.iter().enumerate() {
+            let cell = if column == 0 {
+                format!("{sign}{cell}")
+            } else {
+                cell.clone()
+            };
+            if column + 1 == COLUMNS {
+                writeln!(out, " {cell}")?;
+            } else {
+                let width = width(column) + if column == 0 { sign.len() } else { 0 };
+                write!(out, " {cell:>width$} ")?;
+            }
+        }
     }
     Ok(())
 }
