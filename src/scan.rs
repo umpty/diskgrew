@@ -9,7 +9,7 @@ use rustix::io::Errno;
 
 use crate::estimate::{Age, Clock, Doubt, Numbers, Recent};
 use crate::progress::Progress;
-use crate::system::{Disk, Entry, Lister, open_below};
+use crate::system::{Disk, Entry, Kind, Lister, open_below, shared_bytes};
 use crate::tree::{
     Birth, Directory, File, Index, LARGE, Link, Moment, ROOT, State, Sum, Tree, join,
 };
@@ -36,6 +36,8 @@ pub(crate) enum Reason {
 
 #[derive(Debug, Default)]
 pub(crate) struct Scan {
+    /// The number of the disk.
+    pub(crate) device: u64,
     pub(crate) tree: Tree,
     /// What the times of the files say, for each directory of the tree.
     pub(crate) recent: Vec<Recent>,
@@ -43,6 +45,8 @@ pub(crate) struct Scan {
     pub(crate) ages: Vec<Age>,
     /// Files that kept their content, as far as their times tell.
     pub(crate) renamed: Sum,
+    /// How much of the large new files other files share.
+    pub(crate) shared: u64,
     /// Whether every file that matters has a time of birth.
     pub(crate) has_births: bool,
     pub(crate) problems: Vec<Problem>,
@@ -74,6 +78,8 @@ struct Found {
     here: Recent,
     numbers: Numbers,
     lacks_births: bool,
+    /// The inode, age and shared bytes of large files.
+    sharing: Vec<(u64, Age, u64)>,
 }
 
 #[derive(Default)]
@@ -81,6 +87,7 @@ struct Shared {
     scan: Scan,
     names: Vec<Alias>,
     doubts: Vec<Doubt>,
+    sharing: Vec<(u64, Age, u64)>,
     numbers: Numbers,
     waiting: Vec<(Index, u32)>,
     /// How many threads are reading a directory, which can add to the waiting.
@@ -119,6 +126,7 @@ pub(crate) fn scan(
     if born.is_some_and(|born| born > since) {
         recent.new.bytes = own;
     }
+    shared.scan.device = device(&stat);
     shared.scan.has_births = true;
     shared.scan.recent.push(recent);
     shared.scan.tree.directories.push(Directory {
@@ -213,10 +221,15 @@ impl Pool<'_> {
             return Ok(());
         }
         let result = lister.list(self.disk, directory.as_fd(), path, |entry| {
-            if entry.is_directory {
+            if entry.kind != Kind::File {
                 found.directory(entry, index, self.device, self.clock);
             } else if !entry.is_mount {
                 found.file(entry, index, self.clock);
+                let age = self.clock.age(entry);
+                if entry.can_share && entry.bytes >= LARGE && age != Age::Old {
+                    let bytes = shared_bytes(directory.as_fd(), entry);
+                    found.sharing.push((entry.inode, age, bytes));
+                }
             }
         });
         let others = found.files.len() + found.names.len();
@@ -227,24 +240,24 @@ impl Pool<'_> {
 
 impl Found {
     fn directory(&mut self, entry: &Entry<'_>, parent: Index, device: u64, clock: Clock) {
-        let is_elsewhere = entry.is_mount || entry.device != device;
+        let is_other = entry.is_mount || entry.device != device;
         self.directories.push(Directory {
             parent,
             name: entry.name.into(),
             inode: entry.inode,
             birth: entry.born.into(),
-            own: if is_elsewhere { 0 } else { entry.bytes },
+            own: if is_other { 0 } else { entry.bytes },
             small: Sum::default(),
-            state: if is_elsewhere {
+            state: if is_other {
                 State::Mount
-            } else if entry.is_elsewhere {
+            } else if entry.kind == Kind::CloudDirectory {
                 State::Cloud
             } else {
                 State::Read
             },
         });
         let mut recent = Recent::default();
-        if !is_elsewhere {
+        if !is_other {
             self.numbers.see(entry, clock);
             if clock.age(entry) == Age::New {
                 recent.new.bytes = entry.bytes;
@@ -338,6 +351,7 @@ impl Shared {
         self.names.append(&mut found.names);
         self.doubts.append(&mut found.doubts);
         self.numbers.merge(std::mem::take(&mut found.numbers));
+        self.sharing.append(&mut found.sharing);
         self.scan.has_births &= !std::mem::take(&mut found.lacks_births);
         let here = &mut tree.directories[index as usize];
         here.small = std::mem::take(&mut found.small);
@@ -361,6 +375,7 @@ fn finish(shared: Shared, clock: Clock) -> Scan {
         names,
         doubts,
         numbers,
+        mut sharing,
         ..
     } = shared;
     for name in one_each(names, &scan.tree) {
@@ -402,6 +417,11 @@ fn finish(shared: Shared, clock: Clock) -> Scan {
             scan.renamed += Sum::file(file.bytes);
         }
     }
+    // A file with several names is in the list once for each.
+    sharing.sort_by_key(|&(inode, ..)| inode);
+    sharing.dedup_by_key(|&mut (inode, ..)| inode);
+    sharing.retain(|&(inode, age, _)| numbers.decide(age, inode) == Age::New);
+    scan.shared = sharing.iter().map(|&(.., bytes)| bytes).sum();
     scan.has_births |= clock.is_ordered();
     scan.problems
         .sort_by(|one, other| one.path.cmp(&other.path));

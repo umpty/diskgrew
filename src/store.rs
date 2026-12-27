@@ -189,7 +189,9 @@ impl Store {
             .open(unfinished)?;
         file.write_all(content)?;
         file.sync_all()?;
-        let name = format!("{}-{:08x}.{ENDING}", header.at, checksum(&header.path));
+        // Two runs can start within the smallest step of the clock.
+        let (path, process) = (checksum(&header.path), std::process::id());
+        let name = format!("{}-{path:08x}-{process}.{ENDING}", header.at);
         std::fs::rename(unfinished, self.directory.join(name))
     }
 
@@ -307,6 +309,7 @@ mod tests {
                 inode: 2,
                 birth: Birth(1),
                 files: 0,
+                deleted: 0,
             },
             bytes: 0,
         }

@@ -16,11 +16,12 @@ use crate::estimate::{Age, Recent};
 use crate::json;
 use crate::place::Place;
 use crate::progress::Progress;
-use crate::report::{self, Answer, Estimate, Exact, ExactRows, Report};
+use crate::report::{self, Account, Answer, Estimate, Exact, ExactRows, Report, Then};
 use crate::rows::{self, Limits, Rows, choose};
 use crate::scan::{Scan, scan};
 use crate::snapshot::{self, Header};
 use crate::store::{Saved, Store, closest, nearest};
+use crate::system;
 use crate::text::{escape, size};
 use crate::tree::{Moment, ROOT, Sum, Tree};
 use crate::when::{self, Since, local};
@@ -35,10 +36,6 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         Failure::Told
     };
     let place = Place::find(&look.path).map_err(cannot_read)?;
-    let space = place
-        .disk
-        .space(place.directory.as_fd())
-        .map_err(|error| cannot_read(error.into()))?;
     let now = when::now();
     let store = Store::of_user();
     let snapshots = snapshots(store.as_ref(), &place);
@@ -62,6 +59,21 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         complain(&format!("cannot read {path}: {}", report::reason(problem)));
     }
 
+    let space = place
+        .disk
+        .space(place.directory.as_fd())
+        .map_err(|error| cannot_read(error.into()))?;
+    // Only for a whole disk do its files and its numbers have to agree.
+    let account = place.disk.is_whole().then(|| Account {
+        used: space.used,
+        files: scan.tree.total(),
+        deleted: system::deleted(scan.device),
+        then: past.as_ref().map(|(header, _)| Then {
+            used: header.space.used,
+            files: header.files,
+            deleted: header.deleted,
+        }),
+    });
     let comparison = past.as_ref().map(|(_, tree)| compare(tree, &scan.tree));
     let answer = if let (Some(comparison), Some((header, _))) = (&comparison, &past) {
         Answer::Exact(exact(&place, comparison, header, &scan, look))
@@ -76,6 +88,8 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         now,
         since,
         answer,
+        account,
+        shared: scan.shared,
         problems: &scan.problems,
         others: others
             .filter(|path| place.disk.is_worth_naming(path))
@@ -90,6 +104,10 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
     } else {
         write(&report, look)
     };
+    let deleted = report
+        .account
+        .as_ref()
+        .map_or(0, |account| account.deleted.bytes());
     drop(report);
     drop(comparison);
     let header = Header {
@@ -99,6 +117,7 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         inode: scan.tree.directories[ROOT as usize].inode,
         birth: scan.tree.directories[ROOT as usize].birth,
         files: scan.tree.total(),
+        deleted,
     };
     // Whoever reads the answer may have seen enough. The snapshot is for the
     // next run.

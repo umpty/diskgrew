@@ -24,6 +24,9 @@ struct Json {
     disk: Disk,
     #[serde(flatten)]
     answer: Answer,
+    shared: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account: Option<Account>,
     unreadable: Vec<Unreadable>,
     other_disks: Vec<Path>,
 }
@@ -67,6 +70,28 @@ struct Space {
     size: u64,
     free: u64,
     used: u64,
+}
+
+#[derive(Serialize)]
+struct Account {
+    files: u64,
+    deleted: u64,
+    rest: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_then: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deleted_then: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rest_then: Option<i64>,
+    open: Vec<Open>,
+    all_processes: bool,
+}
+
+#[derive(Serialize)]
+struct Open {
+    bytes: u64,
+    process: u32,
+    program: String,
 }
 
 #[derive(Serialize)]
@@ -192,6 +217,8 @@ pub(crate) fn report(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
             whole: place.disk.is_whole(),
         },
         answer,
+        shared: report.shared,
+        account: report.account.as_ref().map(account),
         unreadable: unreadable.collect(),
         other_disks: report.others.iter().map(|path| full(place, path)).collect(),
     };
@@ -217,6 +244,25 @@ pub(crate) fn snapshots(saved: &[Saved], out: &mut impl Write) -> io::Result<()>
 fn line(json: &impl Serialize, out: &mut impl Write) -> io::Result<()> {
     serde_json::to_writer(&mut *out, json)?;
     out.write_all(b"\n")
+}
+
+fn account(account: &report::Account) -> Account {
+    let open = account.deleted.files.iter().map(|file| Open {
+        bytes: file.bytes,
+        process: file.process,
+        program: String::from_utf8_lossy(&file.program).into_owned(),
+    });
+    let then = account.then.as_ref();
+    Account {
+        files: account.files,
+        deleted: account.deleted.bytes(),
+        rest: account.rest(),
+        files_then: then.map(|then| then.files),
+        deleted_then: then.map(|then| then.deleted),
+        rest_then: account.rest_then(),
+        open: open.collect(),
+        all_processes: account.deleted.is_complete,
+    }
 }
 
 fn time(moment: Moment) -> String {

@@ -137,6 +137,7 @@ impl Recent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::Kind;
 
     const SINCE: Moment = 100;
 
@@ -148,13 +149,13 @@ mod tests {
     ) -> Entry<'static> {
         Entry {
             name: b"name",
-            is_directory: false,
+            kind: Kind::File,
             is_mount: false,
-            is_elsewhere: false,
             device: 1,
             inode,
             names: 1,
             bytes: 1,
+            can_share: false,
             born,
             modified,
             changed,

@@ -220,3 +220,19 @@ fn everything_adds_up_with_many_directories() {
     );
     assert_eq!(new["files"], 300);
 }
+
+#[test]
+#[cfg(target_os = "macos")]
+fn tells_how_much_of_a_new_file_is_shared() {
+    let tree = Tree::new();
+    tree.write("a", 5 * MB);
+    let since = tree.moment();
+    tree.write("first", 1);
+    fs::copy(tree.path("a"), tree.path("copy")).unwrap();
+    let json = tree.json(&["--since", &since]);
+    assert_eq!(rows(&tree, &json["new"]), [("copy".into(), 5)]);
+    assert_eq!(json["shared"], json["new"]["rows"][0]["bytes"]);
+    let text = tree.run(&["--no-save", "--since", &since, "."]).stdout;
+    let line = "\nOf the new files, 5.0 MB is shared with other files and may take nothing\n";
+    assert!(text.contains(line), "{text}");
+}

@@ -3,10 +3,10 @@ use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rustix::fs::{fstat, fstatfs};
+use rustix::fs::{FileType, fstat, fstatfs};
 use rustix::io::{Errno, Result};
 
-use super::{Births, Entry, Space, moment};
+use super::{AllDeleted, Births, Deleted, Entry, Kind, Space, moment};
 use crate::tree::Moment;
 
 #[path = "calls.rs"]
@@ -162,7 +162,7 @@ fn entry(record: &[u8]) -> Option<Result<Entry<'_>>> {
     let _volume = fields.number()?;
     let of_directory = fields.number()?;
     let of_file = fields.number()?;
-    let _fork = fields.number()?;
+    let extended = fields.number()?;
     if common & calls::ERROR != 0 {
         let error = i32::try_from(fields.number()?).ok()?;
         if error != 0 {
@@ -182,13 +182,17 @@ fn entry(record: &[u8]) -> Option<Result<Entry<'_>>> {
     let inode = fields.long()?;
     let mut entry = Entry {
         name,
-        is_directory,
+        kind: match (is_directory, flags & calls::DATALESS != 0) {
+            (true, false) => Kind::Directory,
+            (true, true) => Kind::CloudDirectory,
+            (false, _) => Kind::File,
+        },
         is_mount: false,
-        is_elsewhere: flags & calls::DATALESS != 0,
         device: device.into(),
         inode,
         names: 1,
         bytes: 0,
+        can_share: false,
         born: Some(born),
         modified,
         changed,
@@ -207,6 +211,48 @@ fn entry(record: &[u8]) -> Option<Result<Entry<'_>>> {
         if of_file & calls::FILE_SIZE != 0 {
             entry.bytes = fields.long()?;
         }
+        if extended & calls::EXTENDED_FLAGS != 0 {
+            entry.can_share = fields.long()? & calls::MAY_SHARE_BLOCKS != 0;
+        }
     }
     Some(Ok(entry))
+}
+
+/// How much of a file other files share, so that its removal does not free it.
+pub(crate) fn shared_bytes(directory: BorrowedFd<'_>, entry: &Entry<'_>) -> u64 {
+    let private = CString::new(entry.name).ok();
+    let private = private.and_then(|name| calls::private_bytes(directory, &name));
+    private.map_or(0, |private| entry.bytes.saturating_sub(private))
+}
+
+/// Finds the files on a disk that are deleted and still open.
+pub(crate) fn deleted(device: u64) -> AllDeleted {
+    let mut open = Vec::new();
+    let mut is_complete = true;
+    for number in calls::processes() {
+        let descriptors = match calls::open_files(number) {
+            Ok(descriptors) => descriptors,
+            Err(error) => {
+                is_complete &= error != Errno::PERM;
+                continue;
+            }
+        };
+        for descriptor in descriptors {
+            let Some(file) = calls::open_file(number, descriptor) else {
+                continue;
+            };
+            let is_file = FileType::from_raw_mode(file.vst_mode) == FileType::RegularFile;
+            if is_file && file.vst_nlink == 0 && u64::from(file.vst_dev) == device {
+                let deleted = Deleted {
+                    process: number.unsigned_abs(),
+                    program: calls::program(number),
+                    bytes: u64::try_from(file.vst_blocks)
+                        .unwrap_or(0)
+                        .saturating_mul(512),
+                };
+                open.push((file.vst_ino, deleted));
+            }
+        }
+    }
+    AllDeleted::new(open, is_complete)
 }

@@ -7,7 +7,7 @@ use crate::compare::{Moved, Past};
 use crate::place::Place;
 use crate::rows::{Row, Rows};
 use crate::scan::{Problem, Reason};
-use crate::system::Space;
+use crate::system::{AllDeleted, Space};
 use crate::text::{count, escape, size};
 use crate::tree::{LARGE, Moment, Sum};
 use crate::when::{local, local_exact};
@@ -45,6 +45,41 @@ pub(crate) struct ExactRows {
     pub(crate) past: Vec<Past>,
 }
 
+/// What a whole disk uses, and what is known about it.
+pub(crate) struct Account {
+    pub(crate) used: u64,
+    pub(crate) files: u64,
+    pub(crate) deleted: AllDeleted,
+    pub(crate) then: Option<Then>,
+}
+
+pub(crate) struct Then {
+    pub(crate) used: u64,
+    pub(crate) files: u64,
+    pub(crate) deleted: u64,
+}
+
+impl Account {
+    /// What is used and in no file that was seen. Less than nothing when files
+    /// share what they take.
+    pub(crate) fn rest(&self) -> i64 {
+        difference(self.used, self.files.saturating_add(self.deleted.bytes()))
+    }
+
+    pub(crate) fn rest_then(&self) -> Option<i64> {
+        let then = self.then.as_ref()?;
+        Some(difference(
+            then.used,
+            then.files.saturating_add(then.deleted),
+        ))
+    }
+}
+
+fn difference(one: u64, other: u64) -> i64 {
+    let size = i64::try_from(one.abs_diff(other)).unwrap_or(i64::MAX);
+    if one < other { -size } else { size }
+}
+
 pub(crate) enum Answer {
     Estimate(Estimate),
     Exact(Exact),
@@ -57,6 +92,10 @@ pub(crate) struct Report<'a> {
     /// The moment that is compared with.
     pub(crate) since: Moment,
     pub(crate) answer: Answer,
+    /// Only for a whole disk.
+    pub(crate) account: Option<Account>,
+    /// How much of the large new files other files share.
+    pub(crate) shared: u64,
     pub(crate) problems: &'a [Problem],
     /// Places below the path where another disk is mounted.
     pub(crate) others: Vec<&'a [u8]>,
@@ -84,6 +123,16 @@ impl Report<'_> {
         match &self.answer {
             Answer::Estimate(estimate) => self.estimate(out, estimate)?,
             Answer::Exact(exact) => self.exact(out, exact)?,
+        }
+        if self.shared >= LARGE {
+            writeln!(
+                out,
+                "\nOf the new files, {} is shared with other files and may take nothing",
+                size(self.shared)
+            )?;
+        }
+        if let Some(account) = &self.account {
+            Self::account(out, account)?;
         }
         if let Some(line) = self.unreadable() {
             writeln!(out, "\n{line}")?;
@@ -231,6 +280,84 @@ impl Report<'_> {
         }
     }
 
+    fn account(out: &mut impl Write, account: &Account) -> io::Result<()> {
+        let Account {
+            used,
+            files,
+            deleted,
+            then,
+        } = account;
+        if !deleted.files.is_empty() {
+            writeln!(
+                out,
+                "\nDeleted, and still open in a program, {}",
+                size(deleted.bytes())
+            )?;
+            let mut lines: Vec<_> = deleted
+                .files
+                .iter()
+                .take(NAMED)
+                .map(|file| {
+                    let program = escape(&file.program);
+                    [
+                        size(file.bytes),
+                        format!("{program}, process {}", file.process),
+                    ]
+                })
+                .collect();
+            let others = &deleted.files[lines.len()..];
+            if !others.is_empty() {
+                let bytes = others.iter().map(|file| file.bytes).sum();
+                let number = count(others.len() as u64, "other file", "other files");
+                lines.push([size(bytes), number]);
+            }
+            table(out, "", &lines)?;
+        }
+        let change = |now: i64, then: Option<i64>| {
+            then.map_or(String::new(), |then| signed(now.saturating_sub(then), "+"))
+        };
+        let whole = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        let then_whole = |part: fn(&Then) -> u64| then.as_ref().map(|then| whole(part(then)));
+        let rest = account.rest();
+        let used_change = match then_whole(|then| then.used) {
+            Some(then) => format!(", {}", change(whole(*used), Some(then))),
+            None => String::new(),
+        };
+        writeln!(out, "\nUsed, {}{used_change}", size(*used))?;
+        let gone = deleted.bytes();
+        let asked = if deleted.is_complete {
+            ""
+        } else {
+            ", as far as you may see"
+        };
+        let what = if rest < 0 {
+            "because files share what they take"
+        } else {
+            "in no file: snapshots, the file system itself, or not readable"
+        };
+        let lines = [
+            (
+                size(*files),
+                whole(*files),
+                then_whole(|then| then.files),
+                "in files".to_owned(),
+            ),
+            (
+                size(gone),
+                whole(gone),
+                then_whole(|then| then.deleted),
+                format!("in deleted files that are open{asked}"),
+            ),
+            (signed(rest, ""), rest, account.rest_then(), what.to_owned()),
+        ];
+        if then.is_some() {
+            let lines = lines.map(|(size, now, then, what)| [size, change(now, then), what]);
+            table(out, "", &lines)
+        } else {
+            table(out, "", &lines.map(|(size, _, _, what)| [size, what]))
+        }
+    }
+
     fn name(&self, row: &Row) -> String {
         let mut name = escape(&self.place.full(&row.path));
         if row.is_rest {
@@ -278,6 +405,11 @@ impl Report<'_> {
         }
         text
     }
+}
+
+fn signed(bytes: i64, plus: &str) -> String {
+    let sign = if bytes < 0 { "-" } else { plus };
+    format!("{sign}{}", size(bytes.unsigned_abs()))
 }
 
 const ELSEWHERE: &str = "in other places";

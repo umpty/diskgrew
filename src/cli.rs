@@ -31,6 +31,13 @@ With --json, sizes are bytes and times are UTC:
   basis               snapshot, or file_times for an estimate
   disk                size, free and used, and whole when the path holds all
                       files of the disk
+  shared              how much of the new files from 1 MB is shared with other
+                      files, which is known on APFS only
+  account             for a whole disk, what is used: files, deleted for files
+                      that are deleted and open, and the rest, which is below 0
+                      when files share what they take. With a snapshot also as it
+                      was then. open names the deleted files, and all_processes
+                      is false when you may not see those of other users
   unreadable          path and reason of each directory that could not be read
   other_disks         where other disks are mounted, which are left out
 With a snapshot:

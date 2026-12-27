@@ -1,0 +1,46 @@
+name: disks
+
+on:
+  pull_request:
+    paths: ["**.rs", "Cargo.*", "tests/disks*", ".github/workflows/disks.yml"]
+  schedule:
+    - cron: "41 4 * * 3"
+  workflow_dispatch:
+    inputs:
+      macos:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: disks-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: make build
+      - run: sudo tests/disks.sh target/release/diskgrew --root
+      - run: cargo bench --locked
+        env:
+          BUDGET_FILES: 1000000
+  macos:
+    if: ${{ inputs.macos }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - run: make build
+      - run: sudo tests/disks-macos.sh target/release/diskgrew --root
+      - run: cargo bench --locked

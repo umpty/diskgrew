@@ -30,7 +30,7 @@ The tools that were used were built from source on 2026-12-27 and run on one sma
 ## What makes this one worth using
 
 1. The first run already answers. The time of birth of a file, which most file systems record, tells what is new since last week. On APFS, where programs give new files an old time of birth, the order of the inode numbers tells it. The answer is marked as an estimate, and a file that only changed is counted apart, as "at most".
-2. The numbers are those of the disk. Sizes are what files take, a file with several names counts once, and other disks and what could not be read are named.
+2. The numbers are those of the disk. Sizes are what files take, a file with several names counts once, and other disks and what could not be read are named. For a whole disk the sum is held against what `df` says is used: deleted files that are still open are named with their program, also in a container, and what is in no file at all has a line of its own.
 
 ## Stack
 
@@ -40,6 +40,7 @@ Rust: one binary for people without a toolchain, millions of files on all cores,
 
 - `diskgrew [path]` shows what grew since a moment, by default a week ago: from the times of the files when nothing was recorded, and compared with a snapshot when there is one.
 - Each run saves a snapshot and removes the ones that are no longer needed. `diskgrew list` lists them.
+- For a whole disk: what is used, divided over files, deleted files that are open, and the rest.
 - Text for people, JSON for programs.
 
 ## Non goals
@@ -73,12 +74,14 @@ Snapshots are stored per user in the state directory of the platform. Each file 
 | File times | They are set by programs. Each source is only used for what it proves, see Choices |
 | Snapshots | Only the owner can read them (mode 0600 in a directory with 0700), because they hold names of files. The compression has a checksum. Every number is checked against its range, lengths are limited, and nothing is reserved before it is read. A damaged one is named and not used |
 | `HOME`, `XDG_STATE_HOME` | Relative paths are ignored. Root does not write in a directory of somebody else, which `sudo` can leave in place |
+| Other processes | On Linux their links in `/proc`, on macOS the calls of `libproc`. Nothing is opened. A name of a program is escaped. A process that ends in between is skipped, and one of another user is named as not seen |
 | The list of mounts | Written by the kernel, read as bytes. A line that makes no sense is skipped |
 
 ## Choices
 
 - **What is new.** On Linux the time of birth is set by the kernel, except on file systems that let programs or a server set it (NTFS, NFS, SMB, FUSE): there a file that changed in any way counts as "at most". On macOS a program that sets an old date moves the time of birth back with it, as `tar` and `cp -p` do. APFS numbers its inodes in the order of birth and uses no number twice, and the time of the last status change cannot be set. So every inode up to the highest one that did not change since then is old, and a file above the lowest one with a recent birth is new. What falls between the two counts as changed, "at most".
 - **A file that only has a new name, owner or permissions** is in none of the sums. Its total is shown, because a program can also set the old time back after it wrote.
+- **Deleted files in a container** are on the disk below the layers of the container. A file counts when its process writes to it, because only then is it surely not one of the image, which stays whatever the container deletes.
 - **Every mount below the path is left out**, also a second mount of the same disk, so nothing counts twice.
 - **`/` on macOS** is the volume with the files of the users. The volume of the system is sealed and cannot grow.
 - **Rows.** The largest place is divided as long as one part explains nearly all of it, or a few parts most of it. Everything that has no row is in the sum of the other places, so the rows always add up to the total.
@@ -97,6 +100,8 @@ Snapshots are stored per user in the state directory of the platform. Each file 
 ## Done
 
 - On the tree of the prior art the first run names the new file only, and the old file as "at most".
-- The sum of a tree of new files is that of `du` on ext4, XFS, btrfs, tmpfs and APFS.
+- The sum of a tree of new files is that of `du` on ext4, XFS, btrfs, APFS and HFS+ (`tests/disks.sh`, `tests/disks-macos.sh`).
+- The sum of all differences is the real one, for random changes (`src/compare/tests.rs`).
+- A snapshot never fills a disk: on one of 5 MB the answer comes, nothing is saved and nothing is left behind.
 - 1,000,000 files stay within the budget.
 - Every option, exit code and JSON field is documented and tested.

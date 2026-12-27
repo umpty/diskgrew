@@ -75,6 +75,8 @@ To have a snapshot of every day, add a line like this to the crontab of root, wi
 - Sizes are what files take on the disk, not how long they are. Units are powers of 1000.
 - A file with several names counts once. Other disks below the path are not entered, and named.
 - An estimate knows new files from the time of birth that the file system records. A file that only changed is counted apart, because nobody can tell by how much it grew.
+- For a whole disk, the last part of the answer explains what is used: what is in files, what is in deleted files that a program still has open, and what is in no file, such as snapshots of the file system. Growth that is in no file is named instead of missing.
+- Copies on APFS, btrfs and XFS can share what they take, and each counts in full. On APFS the answer says how much of the new files is shared. On the others it only shows in the last part, as less than nothing.
 - A directory that could not be read, then or now, counts for nothing and is named. The exit code is then 3.
 
 ## Development
