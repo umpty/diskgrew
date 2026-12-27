@@ -1,0 +1,212 @@
+use std::ffi::CString;
+use std::os::fd::BorrowedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use rustix::fs::{fstat, fstatfs};
+use rustix::io::{Errno, Result};
+
+use super::{Births, Entry, Space, moment};
+use crate::tree::Moment;
+
+#[path = "calls.rs"]
+#[expect(unsafe_code, reason = "calls of macOS that no library wraps")]
+mod calls;
+
+/// The file system that is scanned.
+#[derive(Debug)]
+pub(crate) struct Disk {
+    is_whole: bool,
+    births: Births,
+}
+
+impl Disk {
+    pub(crate) fn new(path: &Path, directory: BorrowedFd<'_>) -> Self {
+        let system = fstatfs(directory);
+        let is = |field: &[i8], value: &[u8]| text(field) == value;
+        let path = path.as_os_str().as_bytes();
+        Self {
+            is_whole: system.is_ok_and(|system| is(&system.f_mntonname, path)),
+            births: if system.is_ok_and(|system| is(&system.f_fstypename, b"apfs")) {
+                Births::Numbered
+            } else {
+                Births::Claimed
+            },
+        }
+    }
+
+    /// Whether the scanned path holds all files of its file system.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.is_whole
+    }
+
+    pub(crate) fn births(&self) -> Births {
+        self.births
+    }
+
+    #[expect(clippy::unused_self, reason = "Linux has the same call")]
+    pub(crate) fn birth(&self, directory: BorrowedFd<'_>) -> Option<Moment> {
+        let stat = fstat(directory).ok()?;
+        Some(moment(stat.st_birthtime, stat.st_birthtime_nsec))
+    }
+
+    #[expect(clippy::unused_self, reason = "Linux has the same call")]
+    pub(crate) fn space(&self, directory: BorrowedFd<'_>) -> Result<Space> {
+        let system = fstatfs(directory)?;
+        let bytes = |blocks: u64| blocks.saturating_mul(system.f_bsize.into());
+        let mount = CString::new(text(&system.f_mntonname)).unwrap_or_default();
+        Ok(Space {
+            size: bytes(system.f_blocks),
+            free: bytes(system.f_bavail),
+            // The volumes of a disk share its free space, so what is not free
+            // is not what this one uses.
+            used: calls::used_by_volume(&mount)
+                .unwrap_or_else(|| bytes(system.f_blocks.saturating_sub(system.f_bfree))),
+        })
+    }
+
+    #[expect(clippy::unused_self, reason = "Linux has the same call")]
+    pub(crate) fn is_worth_naming(&self, _path: &[u8]) -> bool {
+        true
+    }
+}
+
+/// The bytes of a field before its first zero.
+fn text(field: &[i8]) -> Vec<u8> {
+    let bytes = field.iter().map(|byte| byte.cast_unsigned());
+    bytes.take_while(|&byte| byte != 0).collect()
+}
+
+/// Reads directories, one after the other.
+pub(crate) struct Lister {
+    buffer: Vec<u8>,
+}
+
+impl Lister {
+    pub(crate) fn new() -> Self {
+        const BUFFER: usize = 1 << 17;
+        Self {
+            buffer: vec![0; BUFFER],
+        }
+    }
+
+    /// Shows every entry of an open directory. `path` is the one below the root.
+    pub(crate) fn list(
+        &mut self,
+        _disk: &Disk,
+        directory: BorrowedFd<'_>,
+        _path: &[u8],
+        mut show: impl FnMut(&Entry<'_>),
+    ) -> Result<()> {
+        loop {
+            let count = calls::entries(directory, &mut self.buffer)?;
+            if count == 0 {
+                return Ok(());
+            }
+            let mut rest = &self.buffer[..];
+            for _ in 0..count {
+                let length = Fields(rest).number().ok_or(Errno::IO)?;
+                let length = usize::try_from(length).unwrap_or(usize::MAX);
+                let (record, after) = rest.split_at_checked(length).ok_or(Errno::IO)?;
+                rest = after;
+                match entry(record).ok_or(Errno::IO)? {
+                    Ok(entry) => show(&entry),
+                    // Removed since the directory was read.
+                    Err(Errno::NOENT) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+}
+
+/// Takes the parts of a record one by one. Every part starts at a multiple of 4.
+struct Fields<'a>(&'a [u8]);
+
+impl<'a> Fields<'a> {
+    fn bytes<const LENGTH: usize>(&mut self) -> Option<[u8; LENGTH]> {
+        let (bytes, rest) = self.0.split_first_chunk()?;
+        self.0 = rest;
+        Some(*bytes)
+    }
+
+    fn number(&mut self) -> Option<u32> {
+        self.bytes().map(u32::from_ne_bytes)
+    }
+
+    fn long(&mut self) -> Option<u64> {
+        self.bytes().map(u64::from_ne_bytes)
+    }
+
+    fn time(&mut self) -> Option<Moment> {
+        let seconds = self.bytes().map(i64::from_ne_bytes)?;
+        let nanoseconds = self.bytes().map(i64::from_ne_bytes)?;
+        Some(moment(seconds, nanoseconds))
+    }
+
+    /// A name is stored behind the fixed parts, and its place counts from here.
+    fn name(&mut self) -> Option<&'a [u8]> {
+        let here = self.0;
+        let place = usize::try_from(self.number()?).ok()?;
+        let length = usize::try_from(self.number()?).ok()?;
+        let name = here.get(place..place.checked_add(length)?)?;
+        name.split(|&byte| byte == 0).next()
+    }
+}
+
+/// Reads one record. The outer answer is empty when it makes no sense.
+fn entry(record: &[u8]) -> Option<Result<Entry<'_>>> {
+    let mut fields = Fields(record);
+    let _length = fields.number()?;
+    let common = fields.number()?;
+    let _volume = fields.number()?;
+    let of_directory = fields.number()?;
+    let of_file = fields.number()?;
+    let _fork = fields.number()?;
+    if common & calls::ERROR != 0 {
+        let error = i32::try_from(fields.number()?).ok()?;
+        if error != 0 {
+            return Some(Err(Errno::from_raw_os_error(error)));
+        }
+    }
+    let name = fields.name()?;
+    if common & calls::ALWAYS != calls::ALWAYS {
+        return None;
+    }
+    let device = fields.number()?;
+    let is_directory = fields.number()? == calls::DIRECTORY;
+    let born = fields.time()?;
+    let modified = fields.time()?;
+    let changed = fields.time()?;
+    let flags = fields.number()?;
+    let inode = fields.long()?;
+    let mut entry = Entry {
+        name,
+        is_directory,
+        is_mount: false,
+        is_elsewhere: flags & calls::DATALESS != 0,
+        device: device.into(),
+        inode,
+        names: 1,
+        bytes: 0,
+        born: Some(born),
+        modified,
+        changed,
+    };
+    if is_directory {
+        if of_directory & calls::MOUNT_STATUS != 0 {
+            entry.is_mount = fields.number()? & calls::IS_MOUNT_POINT != 0;
+        }
+        if of_directory & calls::DIRECTORY_SIZE != 0 {
+            entry.bytes = fields.long()?;
+        }
+    } else {
+        if of_file & calls::NAMES != 0 {
+            entry.names = fields.number()?;
+        }
+        if of_file & calls::FILE_SIZE != 0 {
+            entry.bytes = fields.long()?;
+        }
+    }
+    Some(Ok(entry))
+}

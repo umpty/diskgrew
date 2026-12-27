@@ -1,0 +1,58 @@
+---
+source: tests/cli/help.rs
+expression: "String::from_utf8(output.stdout).unwrap()"
+---
+Shows what grew on a disk since last week, also on the first run
+
+Usage: diskgrew [OPTIONS] [PATH]
+       diskgrew <COMMAND>
+
+Commands:
+  completions  Print the completion script for a shell
+  man          Print the manual page
+
+Arguments:
+  [PATH]  The disk or directory to examine [default: /]
+
+Options:
+      --since <WHEN>    The moment to compare with: an age such as 12h, 7d or
+                        2w, a date, or a date and time [default: 7d]
+      --depth <NUMBER>  Name directories at most this many levels below the path
+      --rows <NUMBER>   Divide the growth over at most this many places
+                        [default: 10]
+      --json            Write one JSON object
+  -v, --verbose         Tell on stderr why each directory could not be read
+  -h, --help            Print help
+  -V, --version         Print version
+
+Sizes are what files take on the disk, in units of 1000. A file with several
+names counts once. Other disks below the path are left out.
+
+With --json, sizes are bytes and times are UTC:
+  path, at, since     what is compared, at which moment, with which moment
+  basis               file_times: nothing was recorded at that moment
+  disk                size, free and used, and whole when the path holds all
+                      files of the disk
+  new                 files that were made since then: bytes and files in total,
+                      rows with the places that hold most of it, and elsewhere
+                      with the sum of the other places. A row with rest leaves
+                      out what is in other rows
+  changed             the same for files that changed. They grew by at most this
+  births_known        false when the disk does not record when a file was made.
+                      New files are then in changed
+  renamed             files with a new name, owner or permissions only, in none
+                      of the sums
+  unreadable          path and reason of each directory that could not be read
+  other_disks         where other disks are mounted, which are left out
+  A path that is not UTF-8 has its exact bytes in path_hex next to it.
+
+Examples:
+  diskgrew
+  diskgrew --since 2d /home
+  diskgrew --since "2026-12-20 17:30" /var
+
+Exit codes:
+  0    success
+  1    nothing could be read or written
+  2    wrong usage
+  3    success, but a part of the disk could not be read
