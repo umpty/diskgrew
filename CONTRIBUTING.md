@@ -21,4 +21,4 @@ runs the lint, tests and audit of CI. `make fmt` formats. A change is ready when
 ## Deviations
 
 - There is no Windows build, see [docs/brief.md](docs/brief.md#deviations).
-- `src/system/calls.rs` holds the only unsafe code: calls of macOS that no library wraps.
+- `src/system/calls.rs` holds the only unsafe code: calls of macOS that no library wraps. Its tests run under AddressSanitizer in the workflow `disks`, when it is started by hand for macOS, and not in `make test`: that would take a second toolchain and a scarce worker for every change.

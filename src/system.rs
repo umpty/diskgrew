@@ -184,6 +184,19 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_only_called_deleted_is_not() {
+        let tree = tempfile::tempdir().unwrap();
+        let path = tree.path().join("a (deleted)");
+        std::fs::write(&path, vec![1; 700_000]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let about = file.metadata().unwrap();
+        let bytes = about.blocks() * 512;
+        let found = deleted(about.dev()).files;
+        let is_ours = |file: &Deleted| file.process == std::process::id() && file.bytes == bytes;
+        assert!(!found.iter().any(is_ours));
+    }
+
+    #[test]
     fn a_file_that_several_processes_have_open_counts_once() {
         let file = |process, bytes| Deleted {
             process,

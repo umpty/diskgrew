@@ -345,6 +345,14 @@ mod tests {
         assert_eq!(found(&[101 * DAY], 99 * DAY, 100 * DAY), None);
     }
 
+    #[test]
+    fn a_snapshot_from_the_future_is_no_past() {
+        // The clock was wrong then, or is now.
+        let snapshots = [saved(101 * DAY), saved(50 * DAY)];
+        let closest = closest(snapshots.iter(), 99 * DAY, 100 * DAY);
+        assert_eq!(closest.map(|saved| saved.header.at), Some(50 * DAY));
+    }
+
     fn kept(moments: &[Moment], days: usize) -> Vec<Moment> {
         let surplus = surplus(moments, days, &TimeZone::UTC);
         let kept = (0..moments.len()).filter(|index| !surplus.contains(index));

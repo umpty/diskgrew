@@ -44,3 +44,7 @@ jobs:
       - run: make build
       - run: sudo tests/disks-macos.sh target/release/diskgrew --root
       - run: cargo bench --locked
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo +nightly test --locked --lib --target aarch64-apple-darwin
+        env:
+          RUSTFLAGS: -Zsanitizer=address

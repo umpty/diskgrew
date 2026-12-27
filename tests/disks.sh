@@ -15,7 +15,7 @@ export XDG_STATE_HOME=$work/state
 finish() {
   [ -z "$container" ] || docker rm --force "$container" > /dev/null
   [ -z "$holder" ] || kill "$holder" 2> /dev/null || true
-  for place in "$disk/again" "$disk/other" "$disk/window" "$disk" "$work/small"; do
+  for place in "$disk/window-file" "$disk/again" "$disk/other" "$disk/window" "$disk" "$work/small"; do
     ! mountpoint -q "$place" || umount "$place"
   done
   rm -r "$work"
@@ -38,6 +38,17 @@ near() {
   [ "${off#-}" -le "$4" ] || fail "$1 is $2 and not about $3"
 }
 
+# until_is <what it has to answer> <command>
+until_is() {
+  local answer=
+  for _ in $(seq 300); do
+    answer=$("${@:2}" 2> /dev/null || true)
+    [ "$answer" != "$1" ] || return 0
+    sleep 0.1
+  done
+  fail "${*:2} is $answer and not $1"
+}
+
 random() {
   head -c "$2" /dev/urandom > "$1"
 }
@@ -55,6 +66,7 @@ for kind in ext4 xfs btrfs; do
 
   mkdir -p "$disk/log" "$disk/again" "$disk/other" "$disk/window"
   random "$disk/log/large" 20000000
+  random "$disk/log/alone" 3000000
   for number in $(seq 200); do random "$disk/log/$number" $((number * 37)); done
   ln "$disk/log/large" "$disk/name"
   ln "$disk/log/100" "$disk/small-name"
@@ -62,11 +74,13 @@ for kind in ext4 xfs btrfs; do
   sync -f "$disk"
   answer=$(ask --since 1h)
   is "the sum" "$(jq .new.bytes <<< "$answer")" "$(du -sx --block-size=1 "$disk" | cut -f1)"
-  is "the number of files" "$(jq .new.files <<< "$answer")" 202
+  is "the number of files" "$(jq .new.files <<< "$answer")" 203
   is "the whole disk" "$(jq .disk.whole <<< "$answer")" true
   is "the free space" "$(jq .disk.free <<< "$answer")" "$(df --block-size=1 --output=avail "$disk" | tail -1 | tr -d ' ')"
 
   mount --bind "$disk/log" "$disk/again"
+  touch "$disk/window-file"
+  mount --bind "$disk/log/alone" "$disk/window-file"
   mount -t tmpfs none "$disk/window"
   truncate -s 20M "$work/other"
   mkfs.ext4 -q -F "$work/other"
@@ -76,7 +90,7 @@ for kind in ext4 xfs btrfs; do
   mounted=$(ask --since 1h)
   near "the sum with mounts" "$(jq .new.bytes <<< "$mounted")" "$(jq .new.bytes <<< "$answer")" 12288
   is "the list of other disks" "$(jq -c '[.other_disks[].path]' <<< "$mounted")" "[\"$disk/again\",\"$disk/other\"]"
-  umount "$disk/again" "$disk/other" "$disk/window"
+  umount "$disk/again" "$disk/other" "$disk/window" "$disk/window-file"
 
   if [ "$kind" != ext4 ]; then
     before=$(ask --since 1h | jq .account.rest)
@@ -88,15 +102,15 @@ for kind in ext4 xfs btrfs; do
 
   "$program" --quiet "$disk"
   random "$disk/gone" 50000000
-  tail -f "$disk/gone" > /dev/null 2>&1 &
+  sleep 600 3< "$disk/gone" &
   holder=$!
-  until [ "$(readlink "/proc/$holder/fd/3" || true)" = "$disk/gone" ]; do sleep 0.1; done
+  until_is sleep cat "/proc/$holder/comm"
   rm "$disk/gone"
   sync -f "$disk"
   answer=$(ask --since last)
   is "the growth" "$(jq .grew.bytes <<< "$answer")" 0
   near "the deleted file" "$(jq .account.deleted <<< "$answer")" 50000000 200000
-  is "its program" "$(jq -c '.account.open[0] | [.program, .process]' <<< "$answer")" "[\"tail\",$holder]"
+  is "its program" "$(jq -c '.account.open[0] | [.program, .process]' <<< "$answer")" "[\"sleep\",$holder]"
   near "what is in no file" "$(jq .account.rest <<< "$answer")" "$(jq .account.rest_then <<< "$answer")" 5000000
   kill "$holder"
   wait "$holder" 2> /dev/null || true
@@ -128,9 +142,20 @@ for full in "$(($(df --block-size=1 --output=avail "$work/small" | tail -1) - 10
   "$program" --since last "$disk" > "$work/answer" 2> "$work/errors" || code=$?
   is "the exit code" "$code" 3
   grep -q '^Grew, ' "$work/answer" || fail "there is no answer"
-  grep -q 'the snapshot was not saved: ' "$work/errors" || fail "nothing is said: $(cat "$work/errors")"
+  grep -q 'the snapshot was not saved: only .* is free, and a snapshot takes ' "$work/errors" || fail "nothing is said: $(cat "$work/errors")"
   is "the number of snapshots" "$(find "$work/small/diskgrew" -type f | wc -l)" 1
 done
+echo "$kind: fine"
+
+kind="a directory of somebody else"
+export XDG_STATE_HOME=$work/others
+mkdir -p "$XDG_STATE_HOME/diskgrew"
+chown 12345 "$XDG_STATE_HOME/diskgrew"
+code=0
+"$program" --quiet "$disk" 2> "$work/errors" || code=$?
+is "the exit code" "$code" 3
+grep -q 'belongs to another user' "$work/errors" || fail "nothing is said: $(cat "$work/errors")"
+is "the number of snapshots" "$(find "$XDG_STATE_HOME" -type f | wc -l)" 0
 echo "$kind: fine"
 
 [ "${2:-}" = --root ] || exit 0
@@ -138,7 +163,7 @@ umount "$work/small"
 export XDG_STATE_HOME=$work/state
 kind="the whole disk"
 container=$(docker run --detach debian:stable-slim sh -c 'head -c 30000000 /dev/urandom > /large; exec 3>> /large; rm /large; exec sleep 600')
-until [ "$(docker exec "$container" cat /proc/1/comm)" = sleep ]; do sleep 0.1; done
+until_is sleep docker exec "$container" cat /proc/1/comm
 sync -f /
 time "$program" --rows 15 /
 answer=$("$program" --json --since last --no-save / || true)

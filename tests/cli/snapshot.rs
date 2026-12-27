@@ -238,6 +238,10 @@ fn a_snapshot_of_a_directory_above_the_path_is_used() {
     let new = tree.path("new");
     let run = tree.run(&["--since", "last", new.to_str().unwrap()]);
     assert_eq!(run.code, Some(1), "{}", run.stdout);
+    fs::remove_dir_all(&home).unwrap();
+    fs::create_dir(&home).unwrap();
+    let run = tree.run(&["--since", "last", home.to_str().unwrap()]);
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
 }
 
 #[test]
@@ -352,6 +356,8 @@ fn a_snapshot_of_another_disk_is_not_used() {
     tree.save();
     fs::rename(tree.root(), tree.root().with_extension("before")).unwrap();
     fs::create_dir(tree.root()).unwrap();
+    let text = tree.run(&["--no-save", "."]).stdout;
+    assert!(!text.contains("There is a snapshot"), "{text}");
     let run = tree.run(&["--since", "last", "."]);
     assert_eq!(run.code, Some(1));
     assert!(
