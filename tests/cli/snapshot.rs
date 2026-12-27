@@ -102,7 +102,10 @@ fn a_file_that_crosses_one_megabyte_is_neither_new_nor_gone() {
     assert_eq!((&up["new"], &up["then"]), (&false.into(), &Value::Null));
     assert_eq!((&down["gone"], &down["now"]), (&false.into(), &Value::Null));
     let text = tree.run(&["--since", "last", "."]).stdout;
-    assert!(text.contains("  under 1.0 MB -> 9.0 MB  "), "{text}");
+    assert!(
+        text.contains("  elsewhere or under 1.0 MB -> 9.0 MB  "),
+        "{text}"
+    );
     assert!(text.contains("  3.0 MB -> under 1.0 MB  "), "{text}");
 }
 

@@ -82,8 +82,8 @@ pub(crate) fn choose(directories: &[Place<'_>], files: &[Place<'_>], limits: Lim
     let Some(&total) = totals.first() else {
         return Rows::default();
     };
-    let little = total.bytes / LITTLE / limits.rows.max(1) as u64;
-    let is_shown = |sum: Sum| sum.bytes > 0 && sum.bytes >= little;
+    let parts = u128::from(LITTLE) * limits.rows.max(1) as u128;
+    let is_shown = |sum: Sum| sum.bytes > 0 && u128::from(sum.bytes) * parts >= total.bytes.into();
     let children = Children::new(directories, &totals, files);
     let mut chosen = vec![Candidate {
         what: What::Directory(ROOT),

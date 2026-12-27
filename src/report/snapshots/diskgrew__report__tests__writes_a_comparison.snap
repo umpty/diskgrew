@@ -6,11 +6,11 @@ expression: "with(compared_disk, written)"
 Since 2026-12-20 12:00, compared with the snapshot of that moment.
 
 Grew, 53.0 GB
-  +38.0 GB      12.0 GB -> 50.0 GB  /var/lib/docker
-  +12.0 GB                     new  /home/anna/models
-   +2.0 GB  under 1.0 MB -> 2.0 GB  /var/log/debug
-   +1.0 GB                          /var  (the rest of it)
-   +5.0 kB                          in other places
+  +38.0 GB                   12.0 GB -> 50.0 GB  /var/lib/docker
+  +12.0 GB                                  new  /home/anna/models
+   +2.0 GB  elsewhere or under 1.0 MB -> 2.0 GB  /var/log/debug
+   +1.0 GB                                       /var  (the rest of it)
+   +5.0 kB                                       in other places
 
 Shrank, 15.0 GB
   -12.0 GB                    gone  /home/anna/old
