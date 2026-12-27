@@ -42,9 +42,14 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - run: make build
-      - run: sudo tests/disks-macos.sh target/release/diskgrew --root
-      - run: cargo bench --locked
-      - run: rustup toolchain install nightly --profile minimal
-      - run: cargo +nightly test --locked --lib --target aarch64-apple-darwin
+      - run: sudo tests/disks-macos.sh target/release/diskgrew
+      - if: ${{ !cancelled() }}
+        run: sudo tests/disks-macos.sh target/release/diskgrew --root
+      - if: ${{ !cancelled() }}
+        run: cargo bench --locked
+      - if: ${{ !cancelled() }}
+        run: rustup toolchain install nightly --profile minimal
+      - if: ${{ !cancelled() }}
+        run: cargo +nightly test --locked --lib --target aarch64-apple-darwin
         env:
           RUSTFLAGS: -Zsanitizer=address

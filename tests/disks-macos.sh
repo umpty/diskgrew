@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tries the program on real file systems, in disk images that are mounted without
-# showing them. Needs macOS and jq. With --root it also examines the whole disk of
-# the machine, which is meant for a machine without data of anybody.
+# showing them. Needs macOS and jq. With --root it examines the whole disk of the
+# machine instead, which is meant for a machine without data of anybody.
 set -euo pipefail
 
 program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
@@ -34,7 +34,9 @@ ask() {
 }
 
 mkdir "$disk"
-for kind in APFS HFS+ ExFAT; do
+kinds="APFS HFS+ ExFAT"
+[ "${2:-}" != --root ] || kinds=
+for kind in $kinds; do
   hdiutil create -quiet -size 300m -fs "$kind" -volname diskgrew "$work/image.dmg"
   hdiutil attach -quiet -nobrowse -noautofsck -mountpoint "$disk" "$work/image.dmg"
   mkdir "$disk/log"
@@ -53,9 +55,16 @@ for kind in APFS HFS+ ExFAT; do
   rm "$disk/gone"
   sync
   answer=$(ask --since last "$disk")
-  is "the program of the deleted file" "$(jq -c '.account.open | map(select(.process == '"$holder"') | .program)' <<< "$answer")" '["tail"]'
-  near "the deleted file" "$(jq .account.deleted <<< "$answer")" 50000000 1000000
-  near "the rest" "$(jq .account.rest <<< "$answer")" "$(jq .account.rest_then <<< "$answer")" 5000000
+  if [ "$kind" = ExFAT ]; then
+    # Its driver goes on saying that the file has a name, so nobody can tell who
+    # holds it. The space is in no file then, and not missing.
+    is "the number of deleted files" "$(jq '[.account.open[] | select(.process == '"$holder"')] | length' <<< "$answer")" 0
+    near "what is in no file" $(($(jq .account.rest <<< "$answer") - $(jq .account.rest_then <<< "$answer"))) 50000000 5000000
+  else
+    is "the program of the deleted file" "$(jq -c '.account.open | map(select(.process == '"$holder"') | .program)' <<< "$answer")" '["tail"]'
+    near "the deleted file" "$(jq .account.deleted <<< "$answer")" 50000000 1000000
+    near "the rest" "$(jq .account.rest <<< "$answer")" "$(jq .account.rest_then <<< "$answer")" 5000000
+  fi
   kill "$holder"
   wait "$holder" 2> /dev/null || true
   hdiutil detach -quiet "$disk"
