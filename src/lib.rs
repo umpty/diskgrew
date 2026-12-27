@@ -1,15 +1,16 @@
-#![forbid(unsafe_code)]
+//! Shows what grew on a disk since a moment in the past, also when nothing was
+//! recorded at that moment.
+#![deny(unsafe_code)]
 
-pub fn greet(name: &str) -> String {
-    format!("hello, {name}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn greets() {
-        assert_eq!(greet("world"), "hello, world");
-    }
-}
+pub mod cli;
+mod estimate;
+mod json;
+mod place;
+mod progress;
+mod report;
+mod rows;
+mod scan;
+mod system;
+mod text;
+mod tree;
+mod when;

@@ -3,60 +3,89 @@
 | Field | Value |
 |---|---|
 | Size | tool |
-| Blueprint | |
+| Blueprint | [cli.md](https://github.com/umpty/handbook/blob/main/blueprints/cli.md) |
 | Stack | rust |
 | Owner | ssl |
 
 ## Problem
 
-What is hard, slow or impossible today, and for whom.
+A disk is full today and was not last week. `du` and its many successors tell what is large, which is mostly what was always there. What grew can only be seen next to an older state, and nobody recorded one: people look for a tool on the day the disk is full.
 
 ## Users
 
-Who uses this, in what situation, and what they already know.
+People who are at home in a terminal and have a disk that fills up: administrators of a server, developers with containers and caches, owners of a Mac with a small disk. They know `df` and `du`.
 
 ## Prior art
 
-The best existing tools for this problem. The free ones are used before writing this. A paid one may be judged from its manual and its reviews, and says so.
+The tools that were used were built from source on 2026-12-27 and run on one small tree in a Debian container. The tree had an old file that got one byte more, a second hard link to an old file, a sparse file of 5 GB that takes nothing, a renamed directory, a new file of 40 MB and a file of 60 MB that was deleted while a program had it open.
 
 | Tool | Used or read | Gets right | Gets wrong | We take |
 |---|---|---|---|---|
-| | | | | |
+| duTime 0.5.15 | Used | Scheduled scans, events for large files, sizes on the disk with an option, names what it could not read | The first run says that there is nothing to compare. The hard link showed as growth of 30 MB and a loss of 30 MB, the renamed directory as growth and loss, and the sparse file as 5 GB unless `--allocated` is given. Nothing about the deleted file. Linux only, meant to run as a service | Large files one by one, the rest per directory |
+| diskdrift 0.7.1 | Used | Small records, a drill down | Two snapshots are needed. It counted 5.0 GB for the sparse file, 30 MB for the hard link, and the renamed directory twice. Nothing about the deleted file or the free space | A record per directory |
+| gdu 5, ncdu 2 | Used | Fast scans, an export | Show what is large. A comparison takes a second tool and an export from last week | |
+| `find -newerBt` | Used | Knows the time of birth on many systems | Debian's refused to on the file system of a container. Lists files, does not add them up, and misses what an archive unpacked with old dates on a Mac | The idea |
+| diskwatch, watchdirs | Read | Snapshots and the difference with `df`; watchdirs names deleted files that are still open | Each needs a service or an index from before | The comparison with `df` |
 
 ## What makes this one worth using
 
-The one or two things this project does clearly better than everything in the table. If there is nothing, the project is not ready to start.
+1. The first run already answers. The time of birth of a file, which most file systems record, tells what is new since last week. On APFS, where programs give new files an old time of birth, the order of the inode numbers tells it. The answer is marked as an estimate, and a file that only changed is counted apart, as "at most".
+2. The numbers are those of the disk. Sizes are what files take, a file with several names counts once, and other disks and what could not be read are named.
 
 ## Stack
 
-Why this stack, following [stack.md](https://github.com/umpty/handbook/blob/main/stack.md), and what was ruled out.
+Rust: one binary for people without a toolchain, millions of files on all cores, and little memory on a machine that is in trouble ([stack.md](https://github.com/umpty/handbook/blob/main/stack.md), step 3). Go was ruled out because the calls that matter here (`statx`, `getattrlistbulk`) are outside its standard library.
 
 ## Scope
 
-What the first release does.
+- `diskgrew [path]` shows where new and changed files are since a moment, by default a week ago.
+- Text for people, JSON for programs.
 
 ## Non goals
 
-What it will not do.
+- Deleting or moving anything.
+- A service, a schedule of its own, messages, a screen.
+- What is large but did not grow.
+- Windows, see Deviations.
 
 ## Updates
 
-How a user installs this and how they update it, from the table in [updates.md](https://github.com/umpty/handbook/blob/main/updates.md). What is stored, and how it migrates.
+One command installs and updates it on Linux and macOS, with the umpty installer or Homebrew.
 
 ## Budgets
 
 | Budget | Target | Measured by |
 |---|---|---|
-| | | |
+| Start, 99th percentile of 200 runs of `--version` | under 50 ms | `cargo bench` |
+| 1,000,000 files, warm cache, on a worker of GitHub with 4 processors | under 5 s | `cargo bench` |
+| Resident memory on 1,000,000 files | under 200 MB | `cargo bench` |
 
 ## Entry points
 
-What takes input from outside and what each is defended against. An application or product keeps this in `docs/architecture.md`.
+| Input | Defended against |
+|---|---|
+| Arguments | Parsed into types before anything is read |
+| Directory entries | Symbolic links are never followed below the path. No file is opened. A directory is opened relative to the examined one and checked against the device and inode that were seen, so one that is swapped is left out. Mounts are not entered. Content in the cloud is not downloaded |
+| File names | Any bytes. Escaped in text for people, exact in JSON |
+| File times | They are set by programs. Each source is only used for what it proves, see Choices |
+| The list of mounts | Written by the kernel, read as bytes. A line that makes no sense is skipped |
+
+## Choices
+
+- **What is new.** On Linux the time of birth is set by the kernel, except on file systems that let programs or a server set it (NTFS, NFS, SMB, FUSE): there a file that changed in any way counts as "at most". On macOS a program that sets an old date moves the time of birth back with it, as `tar` and `cp -p` do. APFS numbers its inodes in the order of birth and uses no number twice, and the time of the last status change cannot be set. So every inode up to the highest one that did not change since then is old, and a file above the lowest one with a recent birth is new. What falls between the two counts as changed, "at most".
+- **A file that only has a new name, owner or permissions** is in none of the sums. Its total is shown, because a program can also set the old time back after it wrote.
+- **Every mount below the path is left out**, also a second mount of the same disk, so nothing counts twice.
+- **`/` on macOS** is the volume with the files of the users. The volume of the system is sealed and cannot grow.
+- **Rows.** The largest place is divided as long as one part explains nearly all of it, or a few parts most of it. Everything that has no row is in the sum of the other places, so the rows always add up to the total.
 
 ## Deviations
 
-From the blueprint, each with its reason.
+- **No Windows build.** The size that a file takes and whether it has several names are only certain on Windows after every file is opened, which is slow, and NTFS lets programs set the time of birth. A claim that was not proved on a system is not made there. macOS and Linux are what the prior art leaves open too: diskdrift has a Windows application.
+- **Exit code 3** when a part could not be read. The answer is there and it is not complete, which a script has to be able to tell from both success and failure.
 
 ## Done
 
-How we know the first release is good enough: concrete, checkable statements.
+- On the tree of the prior art the first run names the new file only, and the old file as "at most".
+- The sum of a tree of new files is that of `du` on ext4, XFS, btrfs, tmpfs and APFS.
+- 1,000,000 files stay within the budget.
+- Every option, exit code and JSON field is documented and tested.

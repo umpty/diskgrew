@@ -13,3 +13,8 @@ runs the lint, tests and audit of CI. `make fmt` formats. A change is ready when
 - Rust through [rustup](https://rustup.rs); the toolchain is pinned in `rust-toolchain.toml`
 - make
 - `make setup` installs the remaining tools
+
+## Deviations
+
+- There is no Windows build, see [docs/brief.md](docs/brief.md#deviations).
+- `src/system/calls.rs` holds the only unsafe code: calls of macOS that no library wraps.

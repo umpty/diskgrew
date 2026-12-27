@@ -1,0 +1,119 @@
+//! The path that is examined, and how paths below it are written.
+
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use crate::system::{self, Disk};
+use crate::tree::join;
+
+/// On macOS the system and the files of its users are two volumes that look like
+/// one. `/` is the first of them, which cannot grow.
+#[cfg(target_os = "macos")]
+const USERS: (&str, &str) = ("/System/Volumes/Data", "/usr/share/firmlinks");
+
+/// Pairs of a path below the volume and the shorter one that people use.
+type Names = Vec<(Vec<u8>, Vec<u8>)>;
+
+pub(crate) struct Place {
+    /// The path as the user knows it, absolute and without links.
+    path: PathBuf,
+    /// The path that is read.
+    read: PathBuf,
+    names: Names,
+    pub(crate) directory: OwnedFd,
+    pub(crate) disk: Disk,
+}
+
+impl Place {
+    pub(crate) fn find(path: &Path) -> io::Result<Self> {
+        let path = path.canonicalize()?;
+        let (read, names) = volume(&path).unwrap_or_else(|| (path.clone(), Vec::new()));
+        let directory = system::open(&read)?;
+        let disk = Disk::new(&read, directory.as_fd());
+        Ok(Self {
+            path,
+            read,
+            names,
+            directory,
+            disk,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &[u8] {
+        self.path.as_os_str().as_bytes()
+    }
+
+    /// The full path of what is at `below`, with the name that people use.
+    pub(crate) fn full(&self, below: &[u8]) -> Vec<u8> {
+        if below.is_empty() {
+            return self.path().to_vec();
+        }
+        for (long, short) in &self.names {
+            match below.strip_prefix(&long[..]) {
+                Some([]) => return short.clone(),
+                Some([b'/', rest @ ..]) => return join(short, rest),
+                _ => {}
+            }
+        }
+        let read = self.read.as_os_str().as_bytes();
+        [read.strip_suffix(b"/").unwrap_or(read), below].join(&b'/')
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn volume(path: &Path) -> Option<(PathBuf, Names)> {
+    let (users, table) = USERS;
+    if path != Path::new("/") || !Path::new(users).is_dir() {
+        return None;
+    }
+    Some((users.into(), short_names(&std::fs::read(table).ok()?)))
+}
+
+#[cfg(target_os = "linux")]
+fn volume(_path: &Path) -> Option<(PathBuf, Names)> {
+    None
+}
+
+/// Reads lines that hold the short path, a tab, and the path on the volume.
+#[cfg(target_os = "macos")]
+fn short_names(table: &[u8]) -> Names {
+    let line = |line: &[u8]| {
+        let middle = line.iter().position(|&byte| byte == b'\t')?;
+        let (short, long) = (&line[..middle], &line[middle + 1..]);
+        (!short.is_empty() && !long.is_empty()).then(|| (long.to_vec(), short.to_vec()))
+    };
+    table
+        .split(|&byte| byte == b'\n')
+        .filter_map(line)
+        .collect()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_the_short_names_of_macos() {
+        let mut place = Place::find(&std::env::temp_dir()).unwrap();
+        place.path = "/".into();
+        place.read = USERS.0.into();
+        place.names = short_names(b"/Users\tUsers\n/usr/local\tusr/local\nbroken\n\t\n");
+        let full = |below: &[u8]| String::from_utf8(place.full(below)).unwrap();
+        assert_eq!(full(b""), "/");
+        assert_eq!(full(b"Users"), "/Users");
+        assert_eq!(full(b"Users/anna/a"), "/Users/anna/a");
+        assert_eq!(full(b"usr/local/bin"), "/usr/local/bin");
+        assert_eq!(full(b"UsersOld/a"), "/System/Volumes/Data/UsersOld/a");
+        assert_eq!(full(b".Trashes"), "/System/Volumes/Data/.Trashes");
+    }
+
+    #[test]
+    fn the_disk_of_macos_is_that_of_its_users() {
+        let (read, names) = volume(Path::new("/")).unwrap();
+        assert_eq!(read, Path::new(USERS.0));
+        assert!(names.contains(&(b"Users".to_vec(), b"/Users".to_vec())));
+        assert_eq!(volume(Path::new("/Users")), None);
+    }
+}

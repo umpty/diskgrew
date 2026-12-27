@@ -1,0 +1,135 @@
+//! What a scan keeps of a disk: every directory, and the files that matter on
+//! their own.
+
+use std::iter::Sum as IteratorSum;
+use std::ops::{Add, AddAssign};
+
+/// Files from this size are kept one by one. Smaller ones are added up in their
+/// directory.
+pub(crate) const LARGE: u64 = 1_000_000;
+
+/// The place of a directory in the tree. A parent always comes before what is
+/// in it.
+pub(crate) type Index = u32;
+
+pub(crate) const ROOT: Index = 0;
+
+/// Nanoseconds since 1970.
+pub(crate) type Moment = i64;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Sum {
+    pub(crate) bytes: u64,
+    pub(crate) files: u64,
+}
+
+impl Sum {
+    pub(crate) fn file(bytes: u64) -> Self {
+        Self { bytes, files: 1 }
+    }
+}
+
+impl Add for Sum {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(other.bytes),
+            files: self.files.saturating_add(other.files),
+        }
+    }
+}
+
+impl AddAssign for Sum {
+    fn add_assign(&mut self, other: Self) {
+        *self = *self + other;
+    }
+}
+
+impl IteratorSum for Sum {
+    fn sum<I: Iterator<Item = Self>>(all: I) -> Self {
+        all.fold(Self::default(), Add::add)
+    }
+}
+
+/// Whether the content of a directory is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum State {
+    Read,
+    /// All of it or a part could not be read.
+    Unreadable,
+    /// Another disk is mounted here, or this one a second time.
+    Mount,
+    /// Its content is in the cloud, and takes nothing here.
+    Cloud,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Directory {
+    /// The root is its own parent.
+    pub(crate) parent: Index,
+    pub(crate) name: Box<[u8]>,
+    pub(crate) inode: u64,
+    pub(crate) born: Option<Moment>,
+    /// What the directory itself takes.
+    pub(crate) own: u64,
+    /// Files that are not large and have one name.
+    pub(crate) small: Sum,
+    pub(crate) state: State,
+}
+
+/// A large file. With several names it is kept under one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct File {
+    pub(crate) directory: Index,
+    pub(crate) name: Box<[u8]>,
+    pub(crate) inode: u64,
+    pub(crate) born: Option<Moment>,
+    pub(crate) bytes: u64,
+}
+
+/// A file with several names that is not large.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Link {
+    pub(crate) directory: Index,
+    pub(crate) inode: u64,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Tree {
+    pub(crate) directories: Vec<Directory>,
+    pub(crate) files: Vec<File>,
+    pub(crate) links: Vec<Link>,
+}
+
+impl Tree {
+    /// The path below the root, without a leading slash. The root is empty.
+    pub(crate) fn path(&self, index: Index) -> Vec<u8> {
+        path(index, |index| {
+            let directory = &self.directories[index as usize];
+            (directory.parent, &directory.name)
+        })
+    }
+}
+
+/// Joins the names from the root down to `index`.
+pub(crate) fn path<'a>(index: Index, step: impl Fn(Index) -> (Index, &'a [u8])) -> Vec<u8> {
+    let mut names = Vec::new();
+    let mut at = index;
+    while at != ROOT {
+        let (parent, name) = step(at);
+        names.push(name);
+        at = parent;
+    }
+    names.reverse();
+    names.join(&b'/')
+}
+
+/// Joins a path below the root and a name in it.
+pub(crate) fn join(directory: &[u8], name: &[u8]) -> Vec<u8> {
+    if directory.is_empty() {
+        return name.to_vec();
+    }
+    [directory, name].join(&b'/')
+}
