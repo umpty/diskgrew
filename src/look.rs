@@ -262,6 +262,8 @@ fn exact(
         moved: comparison.moved.clone(),
         named: look.rows.into(),
         unknown: comparison.unknown.clone(),
+        mounted: comparison.mounted.clone(),
+        hides: comparison.hides,
     }
 }
 

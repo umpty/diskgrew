@@ -59,9 +59,8 @@ impl From<io::Error> for Unusable {
     }
 }
 
-pub(crate) fn write(header: &Header, tree: &Tree) -> io::Result<Vec<u8>> {
-    let file = [START, VERSION.as_bytes(), b"\n"].concat();
-    let mut out = Writer(GzEncoder::new(file, Compression::fast()));
+fn write_header(header: &Header) -> io::Result<Vec<u8>> {
+    let mut out = Writer(Vec::new());
     out.bytes(&header.path)?;
     out.signed(header.at)?;
     out.bytes(&header.disk)?;
@@ -77,6 +76,21 @@ pub(crate) fn write(header: &Header, tree: &Tree) -> io::Result<Vec<u8>> {
     ] {
         out.number(number)?;
     }
+    Ok(out.0)
+}
+
+fn checksum(bytes: &[u8]) -> u32 {
+    let mut sum = flate2::Crc::new();
+    sum.update(bytes);
+    sum.sum()
+}
+
+pub(crate) fn write(header: &Header, tree: &Tree) -> io::Result<Vec<u8>> {
+    let file = [START, VERSION.as_bytes(), b"\n"].concat();
+    let mut out = Writer(GzEncoder::new(file, Compression::fast()));
+    let start = write_header(header)?;
+    out.bytes(&start)?;
+    out.0.write_all(&checksum(&start).to_le_bytes())?;
     let mut inode = 0;
     out.count(tree.directories.len())?;
     for (index, directory) in (0..).zip(&tree.directories) {
@@ -196,7 +210,16 @@ fn open<R: Read>(file: R) -> Result<Stream<R>, Unusable> {
     )))
 }
 
+/// Reads the header, which has a sum of its own, because the one of the whole
+/// file is only known at its end.
 fn header<R: Read>(from: &mut Reader<R>) -> Result<Header, Unusable> {
+    let start = from.bytes()?;
+    let mut sum = [0; 4];
+    from.0.read_exact(&mut sum)?;
+    if u32::from_le_bytes(sum) != checksum(&start) {
+        return Err(Unusable::Damaged);
+    }
+    let from = &mut Reader(&start[..]);
     Ok(Header {
         path: from.bytes()?,
         at: from.signed()?,
@@ -385,6 +408,20 @@ mod tests {
     fn write_the_file_of_this_version() {
         let path = format!("tests/formats/{VERSION}.snapshot");
         std::fs::write(path, write(&header(), &tree()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_changed_byte_never_gives_another_header() {
+        let file = write(&header(), &tree()).unwrap();
+        for place in 0..file.len() {
+            for change in 1..=u8::MAX {
+                let mut file = file.clone();
+                file[place] ^= change;
+                if let Ok(answer) = read_header(&file[..]) {
+                    assert_eq!(answer, header(), "{place} {change}");
+                }
+            }
+        }
     }
 
     #[test]

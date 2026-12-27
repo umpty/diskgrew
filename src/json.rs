@@ -48,6 +48,7 @@ enum Answer {
         shrank: Section<ExactRow>,
         moved: Vec<Moved>,
         unknown: Vec<Path>,
+        mounted: Vec<Path>,
     },
 }
 
@@ -218,7 +219,7 @@ pub(crate) fn report(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         basis,
         disk: Disk {
             space: report.space.into(),
-            whole: place.disk.is_whole() && report.same_disk.is_empty(),
+            whole: report.is_whole(),
             compresses: place.disk.hides_compression(),
         },
         answer,
@@ -356,6 +357,7 @@ fn compared(place: &Place, exact: &Exact) -> Answer {
         shrank: section(&exact.shrank),
         moved: moved.collect(),
         unknown: exact.unknown.iter().map(|path| full(place, path)).collect(),
+        mounted: exact.mounted.iter().map(|path| full(place, path)).collect(),
     }
 }
 

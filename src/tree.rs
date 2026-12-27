@@ -187,6 +187,19 @@ impl Tree {
         Some(part)
     }
 
+    /// Whether anything is in a directory.
+    pub(crate) fn has_content(&self, index: Index) -> bool {
+        let is_here = |directory: Index| directory == index;
+        self.directories[index as usize].small.files > 0
+            || self
+                .directories
+                .iter()
+                .skip(1)
+                .any(|directory| is_here(directory.parent))
+            || self.files.iter().any(|file| is_here(file.directory))
+            || self.links.iter().any(|link| is_here(link.directory))
+    }
+
     /// What everything takes, in bytes.
     pub(crate) fn total(&self) -> u64 {
         let directories = self

@@ -57,6 +57,11 @@ pub(crate) struct Comparison<'a> {
     /// Directories that could be read only then or only now. What is in them
     /// counts for nothing.
     pub(crate) unknown: Vec<Vec<u8>>,
+    /// Directories that something was mounted on in one of the two states. What
+    /// is in them counts for nothing either.
+    pub(crate) mounted: Vec<Vec<u8>>,
+    /// Whether one of those had something in it in the other.
+    pub(crate) hides: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,20 +207,38 @@ pub(crate) fn compare<'a>(then: &'a Tree, now: &'a Tree) -> Comparison<'a> {
     moved.sort_by(|one, other| {
         (Reverse(one.bytes), &one.to).cmp(&(Reverse(other.bytes), &other.to))
     });
-    let mut unknown: Vec<_> = (0..)
-        .zip(&pairs.then)
-        .filter(|&(index, old)| {
-            let is_known = is_known(&now.directories[index as usize]);
-            old.is_some_and(|old| is_known != self::is_known(&then.directories[old as usize]))
-        })
-        .map(|(index, _)| now.path(index))
-        .collect();
+    let mut unknown = Vec::new();
+    let mut mounted = Vec::new();
+    let mut hides = false;
+    for (index, old) in (0..).zip(&pairs.then) {
+        let Some(old) = *old else {
+            continue;
+        };
+        let was = &then.directories[old as usize];
+        let is = &now.directories[index as usize];
+        if is_known(was) == is_known(is) {
+            continue;
+        }
+        if was.state != State::Mount && is.state != State::Mount {
+            unknown.push(now.path(index));
+            continue;
+        }
+        mounted.push(now.path(index));
+        hides |= if is_known(was) {
+            then.has_content(old)
+        } else {
+            now.has_content(index)
+        };
+    }
     unknown.sort();
+    mounted.sort();
     Comparison {
         nodes,
         items,
         moved,
         unknown,
+        mounted,
+        hides,
     }
 }
 
