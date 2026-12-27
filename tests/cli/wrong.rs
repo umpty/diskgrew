@@ -53,7 +53,7 @@ fn a_closed_pipe_is_the_end_of_output() {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let run = Run::from(
-        tree.command(&["."])
+        tree.command(&["--no-save", "."])
             .stdout(writer)
             .stderr(Stdio::piped())
             .output()
@@ -71,7 +71,7 @@ fn output_that_cannot_be_written_is_a_failure() {
         .open("/dev/full")
         .unwrap();
     let run = Run::from(
-        tree.command(&["."])
+        tree.command(&["--no-save", "."])
             .stdout(full)
             .stderr(Stdio::piped())
             .output()

@@ -1,7 +1,7 @@
 //! The command line: arguments in, output and exit code out.
 
 use std::fmt::Display;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -9,54 +9,69 @@ use clap::{CommandFactory, Parser, Subcommand};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-use crate::estimate::{Age, Recent};
-use crate::json;
-use crate::place::Place;
-use crate::progress::Progress;
-use crate::report::{self, Estimate, Report};
-use crate::rows::{self, Limits, choose};
-use crate::scan::{Scan, scan};
-use crate::text::escape;
-use crate::tree::Sum;
+use crate::look;
 use crate::when::{self, Since};
 
 const WRONG_USAGE: u8 = 2;
-const INCOMPLETE: u8 = 3;
-/// More threads than this slow each other down in the kernel.
-const MOST_THREADS: usize = 8;
+pub(crate) const INCOMPLETE: u8 = 3;
+pub(crate) const KILLED_BY_SIGNAL: u8 = 128;
 
 const HELP: &str = "\
+Each run saves a snapshot, which holds the names and sizes of the directories and
+of the files from 1 MB. A run with a snapshot from around the moment that is asked
+about, off by at most a quarter of the time since then, compares with it. A run
+without one estimates from the times of the files. Kept are the last three
+snapshots of a path and the last one of each day, and no more than 1 GB in total.
+
 Sizes are what files take on the disk, in units of 1000. A file with several
 names counts once. Other disks below the path are left out.
 
 With --json, sizes are bytes and times are UTC:
   path, at, since     what is compared, at which moment, with which moment
-  basis               file_times: nothing was recorded at that moment
+  basis               snapshot, or file_times for an estimate
   disk                size, free and used, and whole when the path holds all
                       files of the disk
+  unreadable          path and reason of each directory that could not be read
+  other_disks         where other disks are mounted, which are left out
+With a snapshot:
+  disk_then           size, free and used at that moment
+  grew, shrank        bytes in total, rows with the places that hold most of it,
+                      and elsewhere with the sum of the other places. A row has
+                      then and now in bytes, and new or gone. Both are false and
+                      then or now is null for a file that was or is under 1 MB.
+                      A row with rest leaves out what is in other rows
+  moved               bytes of what has another path, in no sum, and its path
+                      in from and to
+  unknown             directories that could be read only then or only now, in
+                      no sum
+As an estimate:
   new                 files that were made since then: bytes and files in total,
-                      rows with the places that hold most of it, and elsewhere
-                      with the sum of the other places. A row with rest leaves
-                      out what is in other rows
+                      rows and elsewhere
   changed             the same for files that changed. They grew by at most this
   births_known        false when the disk does not record when a file was made.
                       New files are then in changed
-  renamed             files with a new name, owner or permissions only, in none
-                      of the sums
-  unreadable          path and reason of each directory that could not be read
-  other_disks         where other disks are mounted, which are left out
+  renamed             files with a new name, owner or permissions only, in no
+                      sum
   A path that is not UTF-8 has its exact bytes in path_hex next to it.
 
 Examples:
   diskgrew
   diskgrew --since 2d /home
   diskgrew --since \"2026-12-20 17:30\" /var
+  diskgrew --quiet /srv
 
 Exit codes:
   0    success
-  1    nothing could be read or written
+  1    the path could not be read, the output could not be written, or there is
+       no snapshot for --since last
   2    wrong usage
-  3    success, but a part of the disk could not be read";
+  3    success, but a part of the disk could not be read or compared, or the
+       snapshot could not be saved or used
+  129, 130, 143  stopped by a signal";
+
+const LIST_HELP: &str = "\
+With --json, one object with snapshots: path, at, files with what all files took,
+free, and bytes with the size of the snapshot itself.";
 
 /// Shows what grew on a disk since last week, also on the first run
 #[derive(Debug, Parser)]
@@ -70,6 +85,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List the snapshots
+    #[command(after_help = LIST_HELP)]
+    List {
+        /// Write one JSON object
+        #[arg(long)]
+        json: bool,
+    },
     /// Print the completion script for a shell
     Completions { shell: clap_complete::Shell },
     /// Print the manual page
@@ -77,26 +99,36 @@ enum Command {
 }
 
 #[derive(Debug, clap::Args)]
-struct Look {
+#[expect(clippy::struct_excessive_bools, reason = "each one is an option")]
+pub(crate) struct Look {
     /// The disk or directory to examine
     #[arg(value_name = "PATH", default_value = "/")]
-    path: PathBuf,
-    /// The moment to compare with: an age such as 12h, 7d or 2w, a date, or a
-    /// date and time
+    pub(crate) path: PathBuf,
+    /// The moment to compare with: an age such as 12h, 7d or 2w, a date, a date
+    /// and time, or last for the last snapshot
     #[arg(long, value_name = "WHEN", default_value = "7d", value_parser = since)]
-    since: Since,
+    pub(crate) since: Since,
     /// Name directories at most this many levels below the path
     #[arg(long, value_name = "NUMBER")]
-    depth: Option<u16>,
+    pub(crate) depth: Option<u16>,
     /// Divide the growth over at most this many places
     #[arg(long, value_name = "NUMBER", default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..))]
-    rows: u16,
+    pub(crate) rows: u16,
+    /// Keep the last snapshot of this many days
+    #[arg(long, value_name = "DAYS", default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..))]
+    pub(crate) keep: u16,
+    /// Save no snapshot and remove none
+    #[arg(long)]
+    pub(crate) no_save: bool,
     /// Write one JSON object
     #[arg(long)]
-    json: bool,
+    pub(crate) json: bool,
+    /// Save a snapshot and write only errors
+    #[arg(long, short, conflicts_with_all = ["json", "no_save"])]
+    pub(crate) quiet: bool,
     /// Tell on stderr why each directory could not be read
     #[arg(long, short)]
-    verbose: bool,
+    pub(crate) verbose: bool,
 }
 
 fn since(text: &str) -> Result<Since, &'static str> {
@@ -110,13 +142,15 @@ pub fn main() -> ExitCode {
         Err(error) => return explain(&error),
     };
     let result = match cli.command {
-        None => look(&cli.look),
+        None => look::look(&cli.look),
+        Some(Command::List { json }) => look::list(json),
         Some(Command::Completions { shell }) => print(&completions(shell)),
         Some(Command::Man) => manual().and_then(|page| print(&page)),
     };
     match result {
         Ok(code) => code,
         Err(Failure::Told) => ExitCode::FAILURE,
+        Err(Failure::Signal(code)) => ExitCode::from(code),
         Err(Failure::Output(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
             ExitCode::SUCCESS
         }
@@ -127,10 +161,12 @@ pub fn main() -> ExitCode {
     }
 }
 
-enum Failure {
+pub(crate) enum Failure {
     /// The reason is on stderr already.
     Told,
     Output(io::Error),
+    /// The exit code after a signal.
+    Signal(u8),
 }
 
 impl From<io::Error> for Failure {
@@ -158,7 +194,7 @@ fn explain(error: &clap::Error) -> ExitCode {
 }
 
 /// Writes a message to stderr. There is nowhere to report a failure to do so.
-fn complain(message: &impl Display) {
+pub(crate) fn complain(message: &impl Display) {
     let _ = writeln!(io::stderr(), "diskgrew: {message}");
 }
 
@@ -177,99 +213,4 @@ fn manual() -> Result<Vec<u8>, Failure> {
     let mut page = Vec::new();
     clap_mangen::Man::new(Cli::command()).render(&mut page)?;
     Ok(page)
-}
-
-fn look(look: &Look) -> Result<ExitCode, Failure> {
-    let cannot_read = |error: io::Error| {
-        let path = escape(std::os::unix::ffi::OsStrExt::as_bytes(
-            look.path.as_os_str(),
-        ));
-        complain(&format!("cannot read {path}: {error}"));
-        Failure::Told
-    };
-    let place = Place::find(&look.path).map_err(cannot_read)?;
-    let directory = std::os::fd::AsFd::as_fd(&place.directory);
-    let space = place
-        .disk
-        .space(directory)
-        .map_err(|error| cannot_read(error.into()))?;
-    let now = when::nanoseconds(Timestamp::now());
-    let Since::At(since) = look.since;
-    let processors = std::thread::available_parallelism().map_or(1, usize::from);
-    let progress = Progress::start(true);
-    let scan = scan(
-        &place.directory,
-        &place.disk,
-        since,
-        processors.min(MOST_THREADS),
-        &progress,
-    );
-    drop(progress);
-    let scan = scan.map_err(cannot_read)?;
-    if look.verbose {
-        for problem in &scan.problems {
-            let path = escape(&place.full(&problem.path));
-            complain(&format!("cannot read {path}: {}", report::reason(problem)));
-        }
-    }
-    let others = scan.others.iter().map(|path| &path[..]);
-    let report = Report {
-        place: &place,
-        space,
-        now,
-        since,
-        estimate: estimate(&scan, look),
-        problems: &scan.problems,
-        others: others
-            .filter(|path| place.disk.is_worth_naming(path))
-            .collect(),
-    };
-    let mut out = BufWriter::new(io::stdout().lock());
-    if look.json {
-        json::write(&report, &mut out)?;
-    } else {
-        report.text(&mut out)?;
-    }
-    out.flush()?;
-    Ok(if scan.problems.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::from(INCOMPLETE)
-    })
-}
-
-fn estimate(scan: &Scan, look: &Look) -> Estimate {
-    let limits = Limits {
-        rows: look.rows.into(),
-        depth: look.depth.map_or(usize::MAX, usize::from),
-    };
-    let places = |age: Age, part: fn(&Recent) -> Sum| {
-        let directories: Vec<_> = scan
-            .tree
-            .directories
-            .iter()
-            .zip(&scan.recent)
-            .map(|(directory, recent)| rows::Place {
-                parent: directory.parent,
-                name: &directory.name,
-                sum: part(recent),
-            })
-            .collect();
-        let files = scan.tree.files.iter().zip(&scan.ages);
-        let files: Vec<_> = files
-            .filter(|&(_, &is)| is == age)
-            .map(|(file, _)| rows::Place {
-                parent: file.directory,
-                name: &file.name,
-                sum: Sum::file(file.bytes),
-            })
-            .collect();
-        choose(&directories, &files, limits)
-    };
-    Estimate {
-        new: places(Age::New, |recent| recent.new),
-        changed: places(Age::Changed, |recent| recent.changed),
-        renamed: scan.renamed,
-        has_births: scan.has_births,
-    }
 }

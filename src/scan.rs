@@ -10,7 +10,9 @@ use rustix::io::Errno;
 use crate::estimate::{Age, Clock, Doubt, Numbers, Recent};
 use crate::progress::Progress;
 use crate::system::{Disk, Entry, Lister, open_below};
-use crate::tree::{Directory, File, Index, LARGE, Link, Moment, ROOT, State, Sum, Tree, join};
+use crate::tree::{
+    Birth, Directory, File, Index, LARGE, Link, Moment, ROOT, State, Sum, Tree, join,
+};
 
 /// Deeper directories are not read. No program can name them by their path.
 const DEEPEST: u32 = 4096;
@@ -55,7 +57,7 @@ struct Alias {
     name: Box<[u8]>,
     device: u64,
     inode: u64,
-    born: Option<Moment>,
+    birth: Birth,
     bytes: u64,
     age: Age,
 }
@@ -123,7 +125,7 @@ pub(crate) fn scan(
         parent: ROOT,
         name: Box::default(),
         inode: stat.st_ino,
-        born,
+        birth: born.into(),
         own,
         small: Sum::default(),
         state: State::Read,
@@ -230,7 +232,7 @@ impl Found {
             parent,
             name: entry.name.into(),
             inode: entry.inode,
-            born: entry.born,
+            birth: entry.born.into(),
             own: if is_elsewhere { 0 } else { entry.bytes },
             small: Sum::default(),
             state: if is_elsewhere {
@@ -263,7 +265,7 @@ impl Found {
                 name: name.into(),
                 device: entry.device,
                 inode: entry.inode,
-                born: entry.born,
+                birth: entry.born.into(),
                 bytes: entry.bytes,
                 age,
             });
@@ -272,8 +274,9 @@ impl Found {
                 directory,
                 name: entry.name.into(),
                 inode: entry.inode,
-                born: entry.born,
+                birth: entry.born.into(),
                 bytes: entry.bytes,
+                has_more_names: false,
             };
             self.files.push((file, age));
         } else {
@@ -366,8 +369,9 @@ fn finish(shared: Shared, clock: Clock) -> Scan {
                 directory: name.directory,
                 name: name.name,
                 inode: name.inode,
-                born: name.born,
+                birth: name.birth,
                 bytes: name.bytes,
+                has_more_names: true,
             });
             scan.ages.push(name.age);
         } else {

@@ -3,4 +3,5 @@
 mod common;
 mod estimate;
 mod help;
+mod snapshot;
 mod wrong;

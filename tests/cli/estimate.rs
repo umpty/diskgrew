@@ -119,7 +119,7 @@ fn a_directory_without_permission_is_named() {
     let named = format!("Could not read 4 directories: {root}/1, {root}/2, {root}/3 and 1 more\n");
     assert!(run.stdout.contains(&named), "{}", run.stdout);
     let reason = format!("diskgrew: cannot read {root}/4: Permission denied (os error 13)\n");
-    assert!(run.stderr.ends_with(&reason), "{}", run.stderr);
+    assert!(run.stderr.contains(&reason), "{}", run.stderr);
 }
 
 #[test]
