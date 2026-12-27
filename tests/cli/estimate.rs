@@ -48,13 +48,13 @@ fn an_unpacked_file_with_an_old_date_is_new() {
     let json = tree.json(&["--since", &since]);
     assert_eq!(rows(&tree, &json["new"]), [("package".into(), 3)]);
     assert_eq!(
-        (&json["changed"]["files"], &json["renamed"]["files"]),
+        (&json["changed"]["files"], &json["unclear"]["files"]),
         (&0.into(), &0.into())
     );
 }
 
 #[test]
-fn a_file_that_only_got_another_name_is_not_counted() {
+fn a_file_with_only_a_new_name_is_counted_as_unclear() {
     let tree = Tree::new();
     tree.write("a/large", 2 * MB);
     tree.write("a/small", 1000);
@@ -63,16 +63,45 @@ fn a_file_that_only_got_another_name_is_not_counted() {
     fs::rename(tree.path("a/large"), tree.path("large")).unwrap();
     fs::set_permissions(tree.path("a/small"), Permissions::from_mode(0o600)).unwrap();
     let json = tree.json(&["--since", &since]);
+    let files = |part: &str| json[part]["files"].as_u64().unwrap();
     assert_eq!(
-        (&json["new"]["files"], &json["changed"]["files"]),
-        (&0.into(), &0.into())
+        (files("new"), files("changed"), files("unclear")),
+        (0, 0, 2)
     );
-    assert_eq!(json["renamed"]["files"], 2);
-    let text = tree.run(&["--since", &since, "."]).stdout;
+}
+
+#[test]
+fn growth_behind_an_old_date_is_at_most_and_never_nothing() {
+    let tree = Tree::new();
+    tree.write("vm/image", 1000);
+    tree.backdate("vm/image");
+    tree.write("last", 1);
+    let since = tree.moment();
+    tree.append("vm/image", 5 * MB);
+    tree.backdate("vm/image");
+    let json = tree.json(&["--since", &since]);
+    assert_eq!(rows(&tree, &json["unclear"]), [("vm/image".into(), 5)]);
+    let text = tree.run(&["--no-save", "--since", &since, "."]).stdout;
+    let title = "Changed, or only renamed or given other permissions, grew by at most 5.0 MB\n";
+    assert!(text.contains(title), "{text}");
+    let path = tree.path("vm/image");
     assert!(
-        text.contains(" in 2 files with a new name, owner or permissions only\n"),
+        text.contains(&format!("  1 file  {}\n", path.display())),
         "{text}"
     );
+}
+
+#[test]
+fn says_that_what_moved_here_is_not_known() {
+    let tree = Tree::new();
+    tree.write("other/directory/large", 5 * MB);
+    tree.write("here/a", 1);
+    let since = tree.moment();
+    fs::rename(tree.path("other/directory"), tree.path("here/directory")).unwrap();
+    let here = tree.path("here");
+    let run = tree.run(&["--no-save", "--since", &since, here.to_str().unwrap()]);
+    let sentence = "What was deleted, or moved here from elsewhere on the disk, is not\nknown.\n";
+    assert!(run.stdout.contains(sentence), "{}", run.stdout);
 }
 
 #[test]
@@ -227,12 +256,19 @@ fn tells_how_much_of_a_new_file_is_shared() {
     let tree = Tree::new();
     tree.write("a", 5 * MB);
     let since = tree.moment();
-    tree.write("first", 1);
     fs::copy(tree.path("a"), tree.path("copy")).unwrap();
+    // Nothing certainly new came before it, so it is new or changed.
     let json = tree.json(&["--since", &since]);
-    assert_eq!(rows(&tree, &json["new"]), [("copy".into(), 5)]);
+    assert_eq!(rows(&tree, &json["changed"]), [("copy".into(), 5)]);
+    assert_eq!(json["shared"], json["changed"]["rows"][0]["bytes"]);
+    let since = tree.moment();
+    tree.write("first", 1);
+    fs::copy(tree.path("a"), tree.path("again")).unwrap();
+    let json = tree.json(&["--since", &since]);
+    assert_eq!(rows(&tree, &json["new"]), [("again".into(), 5)]);
     assert_eq!(json["shared"], json["new"]["rows"][0]["bytes"]);
     let text = tree.run(&["--no-save", "--since", &since, "."]).stdout;
-    let line = "\nOf the new files, 5.0 MB is shared with other files and may take nothing\n";
+    let line =
+        "\nOf the new and changed files, 5.0 MB is shared with other files and may take nothing\n";
     assert!(text.contains(line), "{text}");
 }

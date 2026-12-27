@@ -137,7 +137,9 @@ impl Tree {
         for name in path.split(|&byte| byte == b'/') {
             let mut directories = (ROOT..).zip(&self.directories).skip(1);
             root = directories.find_map(|(index, directory)| {
-                (directory.parent == root && *directory.name == *name).then_some(index)
+                let is_it = directory.parent == root && *directory.name == *name;
+                // What is mounted there is another disk, with another history.
+                (is_it && directory.state != State::Mount).then_some(index)
             })?;
         }
         let mut part = Self::default();

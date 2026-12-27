@@ -54,6 +54,7 @@ fn report(place: &Place, answer: Answer) -> Report<'_> {
         shared: 0,
         problems: &[],
         others: Vec::new(),
+        same_disk: Vec::new(),
     }
 }
 
@@ -77,9 +78,10 @@ pub(crate) fn estimated_disk(place: &Place) -> Report<'_> {
             },
         ),
         changed: rows(vec![row("var/log", 6 * GB, 41)], Sum::default()),
-        renamed: Sum {
-            bytes: 7000,
-            files: 2,
+        unclear: rows(vec![row("srv/image", 7000, 2)], Sum::default()),
+        ahead: Sum {
+            bytes: 6000,
+            files: 1,
         },
         has_births: true,
         snapshot: Some(NOW - WEEK / 7),
@@ -98,11 +100,14 @@ pub(crate) fn estimated_disk(place: &Place) -> Report<'_> {
             deleted: AllDeleted {
                 files: files.to_vec(),
                 is_complete: false,
+                is_unasked: false,
+                unknown: vec![b"/images/a".to_vec()],
             },
             then: None,
         }),
         shared: 3 * GB,
         others: vec![b"home", b"mnt/x\xff"],
+        same_disk: vec![b"/volume".to_vec()],
         ..report(place, Answer::Estimate(estimate))
     }
 }
@@ -171,11 +176,13 @@ pub(crate) fn compared_disk(place: &Place) -> Report<'_> {
             deleted: AllDeleted {
                 files: Vec::new(),
                 is_complete: true,
+                is_unasked: false,
+                unknown: Vec::new(),
             },
             then: Some(Then {
                 used: 452 * GB,
                 files: 450 * GB,
-                deleted: GB,
+                deleted: Some(GB),
             }),
         }),
         problems: PROBLEMS,
@@ -258,4 +265,20 @@ fn names_a_few_directories_and_counts_the_rest() {
             "Input/output error (os error 5)",
         ]
     );
+}
+
+#[test]
+fn says_when_deleted_files_were_not_looked_for() {
+    let text = with(
+        |place| {
+            let mut report = compared_disk(place);
+            if let Some(account) = &mut report.account {
+                account.deleted = AllDeleted::unasked();
+            }
+            report
+        },
+        written,
+    );
+    let line = "?            in deleted files that are in use: not asked while a network share";
+    assert!(text.contains(line), "{text}");
 }

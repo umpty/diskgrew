@@ -28,6 +28,8 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - run: make build
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bindfs btrfs-progs dosfstools rsync
+      - run: sudo tests/surroundings.sh target/release/diskgrew
       - run: sudo tests/disks.sh target/release/diskgrew --root
       - run: cargo bench --locked
         env:

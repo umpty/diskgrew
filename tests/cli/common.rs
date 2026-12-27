@@ -184,7 +184,13 @@ impl From<Output> for Run {
     }
 }
 
-/// Whether the tests run as a user that permissions do not stop.
+/// Whether the tests run as a user that permissions do not stop, which leaves
+/// some of them out. A worker never may.
 pub(crate) fn is_root() -> bool {
-    rustix::process::geteuid().is_root()
+    let is_root = rustix::process::geteuid().is_root();
+    assert!(
+        !is_root || std::env::var_os("CI").is_none(),
+        "run the tests as an ordinary user"
+    );
+    is_root
 }

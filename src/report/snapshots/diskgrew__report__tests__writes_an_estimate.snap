@@ -4,7 +4,8 @@ expression: "with(estimated_disk, written)"
 ---
 /  11.0 GB free of 500.0 GB
 Since 2026-12-20 12:00, estimated from the times of the files. A file that was replaced
-counts as new, and what was deleted is not known.
+counts as new. What was deleted, or moved here from elsewhere on the disk, is not
+known.
 There is a snapshot to compare with: --since "2026-12-26 12:00:00"
 
 New files, 51.0 GB
@@ -16,19 +17,26 @@ New files, 51.0 GB
 Changed files, grew by at most 6.0 GB
   6.0 GB  41 files  /var/log
 
-Not counted: 7.0 kB in 2 files with a new name, owner or permissions only
+Changed, or only renamed or given other permissions, grew by at most 7.0 kB
+  7.0 kB  2 files  /srv/image
 
-Of the new files, 3.0 GB is shared with other files and may take nothing
+The clock was wrong: 6.0 kB in 1 file has a time that is yet to come
 
-Deleted, and still open in a program, 9.0 GB
+Of the new and changed files, 3.0 GB is shared with other files and may take nothing
+
+Deleted, and still in use by a program, 9.0 GB
   5.0 GB  postgres, process 812
   2.0 GB  evil\u{1b}[2J, process 9
   1.0 GB  tail, process 10
   1.0 GB  2 other files
 
+Deleted, and held by a loop device, of unknown size: /images/a
+
 Used, 489.0 GB
   470.0 GB  in files
-    9.0 GB  in deleted files that are open, as far as you may see
-    9.9 GB  in no file: snapshots, the file system itself, or not readable
+    9.0 GB  in deleted files that are in use, as far as you may see
+    9.9 GB  in no file that was seen: other places on this disk, snapshots, or not readable
+
+Other places on this disk, not counted: /volume
 
 Other disks, not counted: /home, /mnt/x\xff

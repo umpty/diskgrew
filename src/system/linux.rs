@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rustix::fs::{AtFlags, FileType, RawDir, StatxFlags, StatxTimestamp, fstatvfs, statx};
+use rustix::fs::{AtFlags, FileType, RawDir, Statx, StatxFlags, StatxTimestamp, fstatvfs, statx};
 use rustix::io::{Errno, Result};
 
-use super::{AllDeleted, Births, Deleted, Entry, Kind, Space, moment};
+use super::{AllDeleted, Births, Deleted, Entry, Kind, Other, Space, moment};
 use crate::tree::{Moment, join};
 
 const MOUNTS: &str = "/proc/self/mountinfo";
@@ -56,73 +57,173 @@ const SETS_BIRTHS: [&[u8]; 7] = [
 /// A line of the list of mounts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mount {
+    id: u64,
+    /// The mount that this one lies on.
+    parent: u64,
+    /// The number of the file system. On btrfs its volumes share it, and the
+    /// numbers of their files differ.
+    device: u64,
     /// What part of the file system is mounted.
     root: Vec<u8>,
     point: Vec<u8>,
     kind: Vec<u8>,
+    options: Vec<u8>,
 }
 
 /// The file system that is scanned.
 #[derive(Debug, Default)]
 pub(crate) struct Disk {
-    /// The mounts below the scanned path, relative to it.
+    /// The one that the scanned path is on.
+    mount: Option<Mount>,
+    /// The mounts that lie on it below the scanned path, relative to that.
     below: HashMap<Vec<u8>, Mount>,
     /// The directories that have one of them in it.
     parents: HashSet<Vec<u8>>,
-    is_whole: bool,
-    has_exact_births: bool,
+    /// Whether the scanned path is where it is mounted.
+    is_mount: bool,
+    /// Where other volumes of the same file system are mounted.
+    volumes: Vec<Vec<u8>>,
+    id: Option<Vec<u8>>,
 }
 
 impl Disk {
-    pub(crate) fn new(path: &Path, _directory: BorrowedFd<'_>) -> Self {
+    pub(crate) fn new(path: &Path, directory: BorrowedFd<'_>) -> Self {
         // Without the list the device of a directory still tells other disks.
         let table = std::fs::read(MOUNTS).unwrap_or_default();
-        Self::with(path.as_os_str().as_bytes(), mounts(&table))
-    }
-
-    fn with(path: &[u8], mounts: Vec<Mount>) -> Self {
-        let mut disk = Self::default();
-        let mut above = 0;
-        for mount in mounts {
-            if let Some(relative) = relative(path, &mount.point) {
-                disk.below.insert(relative.to_vec(), mount);
-            } else if (mount.point == path || relative(&mount.point, path).is_some())
-                && mount.point.len() >= above
-            {
-                // The last mount on a place is the one that is seen.
-                above = mount.point.len();
-                disk.has_exact_births =
-                    !SETS_BIRTHS.iter().any(|kind| mount.kind.starts_with(kind));
-                disk.is_whole = mount.point == path
-                    && (mount.kind == b"btrfs" || mount.root == b"/" && mount.kind != b"overlay");
-            }
-        }
-        disk.parents = disk
-            .below
-            .keys()
-            .map(|path| parent(path).to_vec())
-            .collect();
+        let home = Path::new("/proc/self");
+        let id = about(home, directory.as_raw_fd().to_string().as_ref(), "mnt_id:")
+            .and_then(|id| id.parse().ok());
+        let mut disk = Self::with(path.as_os_str().as_bytes(), mounts(&table), id);
+        disk.id = disk
+            .mount
+            .as_ref()
+            .and_then(|mount| id_of(mount, directory));
         disk
     }
 
-    /// Whether the scanned path holds all files of its file system.
+    /// `id` is that of the mount, when the kernel told it.
+    fn with(path: &[u8], mounts: Vec<Mount>, id: Option<u64>) -> Self {
+        let covers = |mount: &&Mount| mount.point == path || relative(&mount.point, path).is_some();
+        let mount = match id {
+            Some(id) => mounts.iter().find(|mount| mount.id == id),
+            // The last mount on a place is the one that is seen.
+            None => mounts
+                .iter()
+                .filter(covers)
+                .max_by_key(|mount| mount.point.len()),
+        };
+        let mount = mount.cloned();
+        let is_volume = |other: &&Mount| {
+            mount.as_ref().is_some_and(|mount| {
+                mount.kind == b"btrfs" && mount.device == other.device && mount.root != other.root
+            })
+        };
+        let volumes = mounts
+            .iter()
+            .filter(is_volume)
+            .map(|other| other.point.clone())
+            .collect();
+        // What lies on another mount is hidden by it, or is part of it.
+        let lies_here = |other: &Mount| {
+            mount
+                .as_ref()
+                .is_none_or(|mount| other.parent == mount.id && other.id != mount.id)
+        };
+        let below: HashMap<_, _> = mounts
+            .into_iter()
+            .filter(lies_here)
+            .filter_map(|other| Some((relative(path, &other.point)?.to_vec(), other)))
+            .collect();
+        Self {
+            parents: below.keys().map(|path| parent(path).to_vec()).collect(),
+            below,
+            is_mount: mount.as_ref().is_some_and(|mount| mount.point == path),
+            mount,
+            volumes,
+            id: None,
+        }
+    }
+
+    fn is(&self, kind: &[u8]) -> bool {
+        self.mount.as_ref().is_some_and(|mount| mount.kind == kind)
+    }
+
+    /// Whether what the file system uses can be held against the scanned path.
+    pub(crate) fn has_account(&self) -> bool {
+        let is_all = self.mount.as_ref().is_some_and(|mount| mount.root == b"/");
+        self.is_mount && (self.is(b"btrfs") || is_all && !self.is(b"overlay"))
+    }
+
+    /// Whether the scanned path holds all files of its file system, apart from
+    /// the places that the scan finds.
     pub(crate) fn is_whole(&self) -> bool {
-        self.is_whole
+        let is_all = self.mount.as_ref().is_some_and(|mount| mount.root == b"/");
+        self.has_account() && is_all && self.volumes.is_empty()
+    }
+
+    /// Where other volumes of this disk are mounted.
+    pub(crate) fn volumes(&self) -> &[Vec<u8>] {
+        &self.volumes
+    }
+
+    /// What the mount at a path below the scanned one is.
+    pub(crate) fn other(&self, path: &[u8]) -> Other {
+        let Some(other) = self.below.get(path) else {
+            // Only btrfs has other volumes without a mount.
+            return if self.is(b"btrfs") {
+                Other::SameDisk
+            } else {
+                Other::Disk
+            };
+        };
+        if self
+            .mount
+            .as_ref()
+            .is_some_and(|mount| mount.device == other.device)
+        {
+            Other::SameDisk
+        } else if NOT_A_DISK.contains(&&other.kind[..])
+            || ALSO_NOT_A_DISK.contains(&&other.kind[..])
+        {
+            Other::NoDisk
+        } else {
+            Other::Disk
+        }
+    }
+
+    /// Whether the sizes of files are from before they were compressed.
+    pub(crate) fn hides_compression(&self) -> bool {
+        let is_option = |option: &[u8]| option.starts_with(b"compress");
+        self.is(b"btrfs")
+            && self
+                .mount
+                .as_ref()
+                .is_some_and(|mount| mount.options.split(|&byte| byte == b',').any(is_option))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_id(&mut self, id: Option<&str>) {
+        self.id = id.map(|id| id.as_bytes().to_vec());
+    }
+
+    /// What tells this disk from every other, when the system knows it.
+    pub(crate) fn id(&self) -> Option<&[u8]> {
+        self.id.as_deref()
     }
 
     pub(crate) fn births(&self) -> Births {
-        if self.has_exact_births {
-            Births::Exact
-        } else {
+        let sets = |mount: &Mount| SETS_BIRTHS.iter().any(|kind| mount.kind.starts_with(kind));
+        if self.mount.as_ref().is_none_or(sets) {
             Births::Claimed
+        } else {
+            Births::Exact
         }
     }
 
     #[expect(clippy::unused_self, reason = "macOS has the same call")]
     pub(crate) fn birth(&self, directory: BorrowedFd<'_>) -> Option<Moment> {
         let stat = statx(directory, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?;
-        let has_birth = stat.stx_mask & StatxFlags::BTIME.bits() != 0;
-        has_birth.then(|| time(&stat.stx_btime))
+        birth(&stat)
     }
 
     #[expect(clippy::unused_self, reason = "macOS has the same call")]
@@ -135,14 +236,20 @@ impl Disk {
             used: bytes(space.f_blocks.saturating_sub(space.f_bfree)),
         })
     }
+}
 
-    /// Whether the mount at a path below the scanned one is worth a word:
-    /// another disk, and not a window on the kernel.
-    pub(crate) fn is_worth_naming(&self, path: &[u8]) -> bool {
-        self.below.get(path).is_none_or(|mount| {
-            !NOT_A_DISK.contains(&&mount.kind[..]) && !ALSO_NOT_A_DISK.contains(&&mount.kind[..])
-        })
+/// The identifier that was written when the file system was made.
+fn id_of(mount: &Mount, directory: BorrowedFd<'_>) -> Option<Vec<u8>> {
+    if mount.kind.starts_with(b"ext") {
+        // Made from the identifier, and there without the help of anything else.
+        let id = fstatvfs(directory).ok()?.f_fsid;
+        return (id != 0).then(|| format!("{id:016x}").into_bytes());
     }
+    let links = std::fs::read_dir("/dev/disk/by-uuid").ok()?;
+    links.flatten().find_map(|link| {
+        let disk = rustix::fs::stat(link.path()).ok()?;
+        (disk.st_rdev == mount.device).then(|| link.file_name().as_bytes().to_vec())
+    })
 }
 
 /// What `path` is below `root`, when it is.
@@ -164,15 +271,38 @@ fn parent(path: &[u8]) -> &[u8] {
 fn mounts(table: &[u8]) -> Vec<Mount> {
     let line = |line: &[u8]| {
         let mut fields = line.split(|&byte| byte == b' ');
-        let root = unescape(fields.nth(3)?);
+        let number = |field: &[u8]| std::str::from_utf8(field).ok()?.parse::<u64>().ok();
+        let id = number(fields.next()?)?;
+        let parent = number(fields.next()?)?;
+        let device = std::str::from_utf8(fields.next()?).ok()?;
+        let (major, minor) = device.split_once(':')?;
+        let device = rustix::fs::makedev(major.parse().ok()?, minor.parse().ok()?);
+        let root = unescape(fields.next()?);
         let point = unescape(fields.next()?);
-        let kind = fields.skip_while(|field| field != b"-").nth(1)?.to_vec();
-        Some(Mount { root, point, kind })
+        let mut last = fields.skip_while(|field| field != b"-").skip(1);
+        let kind = last.next()?.to_vec();
+        let options = last.nth(1).unwrap_or_default().to_vec();
+        Some(Mount {
+            id,
+            parent,
+            device,
+            root,
+            point,
+            kind,
+            options,
+        })
     };
     table
         .split(|&byte| byte == b'\n')
         .filter_map(line)
         .collect()
+}
+
+/// What the kernel says about an open file of a process.
+fn about(process: &Path, descriptor: &OsStr, what: &str) -> Option<String> {
+    let text = std::fs::read_to_string(process.join("fdinfo").join(descriptor)).ok()?;
+    let line = text.lines().find_map(|line| line.strip_prefix(what))?;
+    Some(line.trim().to_owned())
 }
 
 /// The kernel writes spaces, tabs, line breaks and backslashes as three octal
@@ -227,6 +357,12 @@ impl Lister {
             if name == c"." || name == c".." {
                 continue;
             }
+            if has_mounts && disk.below.contains_key(&join(path, name.to_bytes())) {
+                // Asking for more would ask the file system that is mounted here,
+                // which may never answer.
+                show(&Entry::mount(name.to_bytes(), entry.file_type().is_dir()));
+                continue;
+            }
             let wanted = StatxFlags::BASIC_STATS | StatxFlags::BTIME;
             let flags = AtFlags::SYMLINK_NOFOLLOW | AtFlags::NO_AUTOMOUNT;
             let stat = match statx(directory.as_fd(), name, flags, wanted) {
@@ -236,20 +372,19 @@ impl Lister {
                 Err(error) => return Err(error),
             };
             let name = name.to_bytes();
-            let has_birth = stat.stx_mask & StatxFlags::BTIME.bits() != 0;
             show(&Entry {
                 name,
                 kind: match FileType::from_raw_mode(stat.stx_mode.into()) {
                     FileType::Directory => Kind::Directory,
                     _ => Kind::File,
                 },
-                is_mount: has_mounts && disk.below.contains_key(&join(path, name)),
+                is_mount: false,
                 device: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
                 inode: stat.stx_ino,
                 names: stat.stx_nlink,
                 bytes: stat.stx_blocks.saturating_mul(512),
                 can_share: false,
-                born: has_birth.then(|| time(&stat.stx_btime)),
+                born: birth(&stat),
                 modified: time(&stat.stx_mtime),
                 changed: time(&stat.stx_ctime),
             });
@@ -262,52 +397,107 @@ fn time(time: &StatxTimestamp) -> Moment {
     moment(time.tv_sec, time.tv_nsec.into())
 }
 
+/// Some file systems say 1970 when they do not know.
+fn birth(stat: &Statx) -> Option<Moment> {
+    let has_birth = stat.stx_mask & StatxFlags::BTIME.bits() != 0;
+    has_birth
+        .then(|| time(&stat.stx_btime))
+        .filter(|&born| born > 0)
+}
+
 /// How much of a file other files share. Linux tells it only extent by extent.
 pub(crate) fn shared_bytes(_directory: BorrowedFd<'_>, _entry: &Entry<'_>) -> u64 {
     0
 }
 
-/// Finds the files on a disk that are deleted and still open.
-pub(crate) fn deleted(device: u64) -> AllDeleted {
-    let mut open = Vec::new();
-    let mut is_complete = true;
-    let mut layers = HashMap::new();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return AllDeleted::default();
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(process) = name.to_str().and_then(|name| name.parse().ok()) else {
-            continue;
+impl Disk {
+    /// Finds the files on this disk that are deleted and still in use.
+    pub(crate) fn deleted(&self, device: u64) -> AllDeleted {
+        let mut all = AllDeleted::default();
+        let Some(mount) = &self.mount else {
+            return all;
         };
-        let home = entry.path();
+        let mut search = Search {
+            number: mount.device,
+            device,
+            layers: HashMap::new(),
+        };
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return all;
+        };
+        let mut open = Vec::new();
+        all.is_complete = true;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(process) = name.to_str().and_then(|name| name.parse().ok()) {
+                all.is_complete &= search.process(&entry.path(), process, &mut open);
+            }
+        }
+        all = AllDeleted::new(open, all.is_complete);
+        all.unknown = loops();
+        all
+    }
+}
+
+struct Search {
+    /// The number of the file system, and that of the files on it.
+    number: u64,
+    device: u64,
+    /// Which file systems of containers write to it.
+    layers: HashMap<u64, bool>,
+}
+
+const DELETED: &[u8] = b" (deleted)";
+
+impl Search {
+    /// Returns whether the process could be asked everything.
+    fn process(&mut self, home: &Path, process: u32, open: &mut Vec<(u64, Deleted)>) -> bool {
+        // A process that has just ended has nothing open.
+        let may_ask = |error: &std::io::Error| error.kind() != std::io::ErrorKind::PermissionDenied;
         let descriptors = match std::fs::read_dir(home.join("fd")) {
             Ok(descriptors) => descriptors,
-            Err(error) => {
-                // A process that has just ended has nothing open.
-                is_complete &= error.kind() != std::io::ErrorKind::PermissionDenied;
-                continue;
-            }
+            Err(error) => return may_ask(&error),
         };
+        let mut found = Vec::new();
+        let mut table = None;
         for descriptor in descriptors.flatten() {
             let path = descriptor.path();
             let target = std::fs::read_link(&path).unwrap_or_default();
-            if !target.as_os_str().as_bytes().ends_with(b" (deleted)") {
+            if !target.as_os_str().as_bytes().ends_with(DELETED) {
                 continue;
             }
-            let Ok(file) = rustix::fs::stat(&path) else {
+            // The file system is known before the file is touched, because one
+            // that does not answer would hold everything up.
+            let table = table.get_or_insert_with(|| {
+                mounts(&std::fs::read(home.join("mountinfo")).unwrap_or_default())
+            });
+            let id = about(home, &descriptor.file_name(), "mnt_id:");
+            let id = id.and_then(|id| id.parse::<u64>().ok());
+            let Some(mount) = table.iter().find(|mount| Some(mount.id) == id) else {
                 continue;
             };
-            let is_file = FileType::from_raw_mode(file.st_mode) == FileType::RegularFile;
-            if !is_file || file.st_nlink != 0 {
-                continue;
-            }
-            let is_here = file.st_dev == device
-                || *layers
-                    .entry(file.st_dev)
-                    .or_insert_with(|| lies_on(&home, file.st_dev, device))
-                    && is_written(&home, &descriptor.file_name());
+            let is_here = mount.device == self.number
+                || mount.kind == b"overlay"
+                    && self.lies_here(mount)
+                    && is_written(home, &descriptor.file_name());
             if is_here {
+                found.extend(rustix::fs::stat(&path));
+            }
+        }
+        let mut is_complete = true;
+        let maps = std::fs::read(home.join("maps")).unwrap_or_else(|error| {
+            is_complete = may_ask(&error);
+            Vec::new()
+        });
+        for range in mapped(&maps, self.number) {
+            match rustix::fs::stat(home.join("map_files").join(range)) {
+                Ok(file) => found.push(file),
+                Err(error) => is_complete &= may_ask(&error.into()),
+            }
+        }
+        for file in found {
+            let is_file = FileType::from_raw_mode(file.st_mode) == FileType::RegularFile;
+            if is_file && file.st_nlink == 0 {
                 let program = std::fs::read(home.join("comm")).unwrap_or_default();
                 let program = program.strip_suffix(b"\n").unwrap_or(&program).to_vec();
                 let bytes = u64::try_from(file.st_blocks)
@@ -325,31 +515,54 @@ pub(crate) fn deleted(device: u64) -> AllDeleted {
                 ));
             }
         }
+        is_complete
     }
-    AllDeleted::new(open, is_complete)
+
+    /// Whether what a container writes ends up on the disk.
+    fn lies_here(&mut self, layers: &Mount) -> bool {
+        *self.layers.entry(layers.device).or_insert_with(|| {
+            upper(&layers.options).is_some_and(|upper| {
+                rustix::fs::stat(OsStr::from_bytes(&upper))
+                    .is_ok_and(|upper| upper.st_dev == self.device)
+            })
+        })
+    }
 }
 
-/// Whether what a container writes to its file system with this number ends up
-/// on the disk.
-fn lies_on(process: &Path, layers: u64, device: u64) -> bool {
-    let table = std::fs::read(process.join("mountinfo")).unwrap_or_default();
-    upper(&table, layers).is_some_and(|upper| {
-        rustix::fs::stat(std::ffi::OsStr::from_bytes(&upper))
-            .is_ok_and(|upper| upper.st_dev == device)
-    })
+/// The places in memory where a process has a deleted file of a file system.
+fn mapped(maps: &[u8], number: u64) -> Vec<&OsStr> {
+    maps.split(|&byte| byte == b'\n')
+        .filter_map(|line| {
+            let mut fields = line.strip_suffix(DELETED)?.split(|&byte| byte == b' ');
+            let range = fields.next()?;
+            let (major, minor) = std::str::from_utf8(fields.nth(2)?).ok()?.split_once(':')?;
+            let part = |digits| u32::from_str_radix(digits, 16).ok();
+            let device = rustix::fs::makedev(part(major)?, part(minor)?);
+            (device == number).then(|| OsStr::from_bytes(range))
+        })
+        .collect()
+}
+
+/// Deleted files that a loop device holds. The kernel tells their old names and
+/// not what they take.
+fn loops() -> Vec<Vec<u8>> {
+    let devices = std::fs::read_dir("/sys/block")
+        .into_iter()
+        .flatten()
+        .flatten();
+    let mut files: Vec<_> = devices
+        .filter_map(|device| std::fs::read(device.path().join("loop/backing_file")).ok())
+        .filter_map(|file| {
+            let file = file.strip_suffix(b"\n").unwrap_or(&file);
+            file.strip_suffix(DELETED).map(<[u8]>::to_vec)
+        })
+        .collect();
+    files.sort();
+    files
 }
 
 /// The directory that takes the changes to an overlay.
-fn upper(table: &[u8], layers: u64) -> Option<Vec<u8>> {
-    let number = format!(
-        "{}:{}",
-        rustix::fs::major(layers),
-        rustix::fs::minor(layers)
-    );
-    let line = table
-        .split(|&byte| byte == b'\n')
-        .find(|line| line.split(|&byte| byte == b' ').nth(2) == Some(number.as_bytes()))?;
-    let options = line.rsplit(|&byte| byte == b' ').next()?;
+fn upper(options: &[u8]) -> Option<Vec<u8>> {
     let mut options = options.split(|&byte| byte == b',');
     options
         .find_map(|option| option.strip_prefix(b"upperdir="))
@@ -358,13 +571,10 @@ fn upper(table: &[u8], layers: u64) -> Option<Vec<u8>> {
 
 /// Whether a file is open for writing. In a container only such a file is surely
 /// not one of its image, which stays on the disk whatever the container deletes.
-fn is_written(process: &Path, descriptor: &std::ffi::OsStr) -> bool {
+fn is_written(process: &Path, descriptor: &OsStr) -> bool {
     const ACCESS: u32 = 0o3;
-    let about =
-        std::fs::read_to_string(process.join("fdinfo").join(descriptor)).unwrap_or_default();
-    let flags = about.lines().find_map(|line| line.strip_prefix("flags:"));
-    flags
-        .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+    about(process, descriptor, "flags:")
+        .and_then(|flags| u32::from_str_radix(&flags, 8).ok())
         .is_some_and(|flags| flags & ACCESS != 0)
 }
 
@@ -384,7 +594,7 @@ broken line
 ";
 
     fn disk(path: &[u8]) -> Disk {
-        Disk::with(path, mounts(TABLE))
+        Disk::with(path, mounts(TABLE), None)
     }
 
     #[test]
@@ -399,35 +609,77 @@ broken line
     }
 
     #[test]
+    fn a_mount_that_another_one_hides_is_not_there() {
+        let table = b"1 0 8:1 / / rw - ext4 a rw
+2 1 0:9 / /p/q rw - tmpfs b rw
+3 1 8:2 / /p rw - ext4 c rw
+";
+        let disk = Disk::with(b"/p", mounts(table), Some(3));
+        assert!(disk.below.is_empty() && disk.has_account());
+    }
+
+    #[test]
     fn finds_where_a_container_writes() {
-        let table = b"1 0 0:52 / / rw - overlay overlay rw,lowerdir=/a,upperdir=/var/x\\040y/diff,workdir=/w\n\
-2 1 0:53 / /proc rw - proc proc rw\n";
-        assert_eq!(
-            upper(table, rustix::fs::makedev(0, 52)).unwrap(),
-            b"/var/x y/diff"
-        );
-        assert_eq!(upper(table, rustix::fs::makedev(0, 53)), None);
-        assert_eq!(upper(table, rustix::fs::makedev(0, 5)), None);
+        let options = b"rw,lowerdir=/a,upperdir=/var/x\\040y/diff,workdir=/w";
+        assert_eq!(upper(options).unwrap(), b"/var/x y/diff");
+        assert_eq!(upper(b"rw,lowerdir=/a"), None);
+    }
+
+    #[test]
+    fn finds_deleted_files_that_are_only_in_memory() {
+        let maps = b"7f00-7f10 r--s 00000000 08:11 12 /srv/a b (deleted)
+7f20-7f30 r--s 00000000 08:11 13 /srv/c
+7f40-7f50 rw-s 00000000 00:01 14 /dev/zero (deleted)
+7f60-7f70 rw-p 00000000 00:00 0
+";
+        assert_eq!(mapped(maps, rustix::fs::makedev(8, 17)), ["7f00-7f10"]);
+    }
+
+    #[test]
+    fn knows_which_files_a_process_writes_to() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let read = std::fs::File::open(file.path()).unwrap();
+        let home = Path::new("/proc/self");
+        let writes = |file: &std::fs::File| is_written(home, file.as_raw_fd().to_string().as_ref());
+        assert!(writes(file.as_file()));
+        assert!(!writes(&read));
     }
 
     #[test]
     fn knows_which_mounts_are_disks() {
         let root = disk(b"/");
-        for (path, is_disk) in [
-            (&b"home"[..], true),
-            (b"mnt/again", true),
-            (b"proc", false),
-            (b"layers", false),
-            (b"a/subvolume", true),
+        for (path, other) in [
+            (&b"home"[..], Other::Disk),
+            (b"mnt/again", Other::SameDisk),
+            (b"proc", Other::NoDisk),
+            (b"layers", Other::NoDisk),
+            (b"appeared", Other::Disk),
         ] {
-            assert_eq!(root.is_worth_naming(path), is_disk);
+            assert_eq!(root.other(path), other);
         }
+        assert_eq!(disk(b"/pool").other(b"volume"), Other::SameDisk);
+    }
+
+    #[test]
+    fn a_volume_of_btrfs_is_not_the_whole_disk() {
+        let table = b"1 0 0:30 /root / rw - btrfs /dev/a rw
+2 1 0:30 /home /home rw - btrfs /dev/a rw,compress=zstd:1
+3 1 0:31 / /pool rw - btrfs /dev/b rw
+";
+        let disk = |path: &[u8]| Disk::with(path, mounts(table), None);
+        let root = disk(b"/");
+        assert!(root.has_account() && !root.is_whole() && !root.hides_compression());
+        assert_eq!(root.volumes(), [b"/home"]);
+        assert_eq!(root.other(b"home"), Other::SameDisk);
+        assert_eq!(root.other(b"pool"), Other::Disk);
+        assert!(disk(b"/pool").is_whole());
+        assert!(disk(b"/home").hides_compression());
     }
 
     #[test]
     fn knows_where_the_time_of_birth_can_be_false() {
         let table = b"1 0 8:1 / / rw - ext4 a rw\n2 1 0:9 / /mnt rw - fuse.sshfs b rw\n";
-        let births = |path: &[u8]| Disk::with(path, mounts(table)).births();
+        let births = |path: &[u8]| Disk::with(path, mounts(table), None).births();
         assert_eq!(births(b"/srv"), Births::Exact);
         assert_eq!(births(b"/mnt"), Births::Claimed);
         assert_eq!(births(b"/mnt/a"), Births::Claimed);
@@ -438,7 +690,7 @@ broken line
         for (path, is_whole) in [
             (&b"/home"[..], true),
             (b"/mnt/again", false),
-            (b"/pool", true),
+            (b"/pool", false),
             (b"/layers", false),
             (b"/etc", false),
         ] {

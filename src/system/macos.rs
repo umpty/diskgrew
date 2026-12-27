@@ -6,7 +6,7 @@ use std::path::Path;
 use rustix::fs::{FileType, fstat, fstatfs};
 use rustix::io::{Errno, Result};
 
-use super::{AllDeleted, Births, Deleted, Entry, Kind, Space, moment};
+use super::{AllDeleted, Births, Deleted, Entry, Kind, Other, Space, moment};
 use crate::tree::Moment;
 
 #[path = "calls.rs"]
@@ -18,6 +18,7 @@ mod calls;
 pub(crate) struct Disk {
     is_whole: bool,
     births: Births,
+    id: Option<Vec<u8>>,
 }
 
 impl Disk {
@@ -32,12 +33,59 @@ impl Disk {
             } else {
                 Births::Claimed
             },
+            id: system.ok().and_then(|system| {
+                let mount = CString::new(text(&system.f_mntonname)).ok()?;
+                calls::id_of_volume(&mount)
+            }),
         }
+    }
+
+    /// Whether what the file system uses can be held against the scanned path.
+    pub(crate) fn has_account(&self) -> bool {
+        self.is_whole
     }
 
     /// Whether the scanned path holds all files of its file system.
     pub(crate) fn is_whole(&self) -> bool {
         self.is_whole
+    }
+
+    #[expect(clippy::unused_self, reason = "Linux has the same call")]
+    pub(crate) fn volumes(&self) -> &[Vec<u8>] {
+        &[]
+    }
+
+    #[expect(clippy::unused_self, reason = "Linux has the same call")]
+    pub(crate) fn other(&self, _path: &[u8]) -> Other {
+        Other::Disk
+    }
+
+    #[expect(clippy::unused_self, reason = "Linux has the same call")]
+    pub(crate) fn hides_compression(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_id(&mut self, id: Option<&str>) {
+        self.id = id.map(|id| id.as_bytes().to_vec());
+    }
+
+    /// What tells this disk from every other, when the system knows it.
+    pub(crate) fn id(&self) -> Option<&[u8]> {
+        self.id.as_deref()
+    }
+
+    #[expect(clippy::unused_self, reason = "Linux has the same call")]
+    pub(crate) fn deleted(&self, device: u64) -> AllDeleted {
+        // Asking about an open file asks its file system, and one that does not
+        // answer would hold the program up.
+        if calls::mounts()
+            .iter()
+            .any(|mount| is_share(mount.f_flags, &text(&mount.f_fstypename)))
+        {
+            return AllDeleted::unasked();
+        }
+        deleted(device)
     }
 
     pub(crate) fn births(&self) -> Births {
@@ -47,7 +95,7 @@ impl Disk {
     #[expect(clippy::unused_self, reason = "Linux has the same call")]
     pub(crate) fn birth(&self, directory: BorrowedFd<'_>) -> Option<Moment> {
         let stat = fstat(directory).ok()?;
-        Some(moment(stat.st_birthtime, stat.st_birthtime_nsec))
+        known(moment(stat.st_birthtime, stat.st_birthtime_nsec))
     }
 
     #[expect(clippy::unused_self, reason = "Linux has the same call")]
@@ -64,11 +112,17 @@ impl Disk {
                 .unwrap_or_else(|| bytes(system.f_blocks.saturating_sub(system.f_bfree))),
         })
     }
+}
 
-    #[expect(clippy::unused_self, reason = "Linux has the same call")]
-    pub(crate) fn is_worth_naming(&self, _path: &[u8]) -> bool {
-        true
-    }
+/// Whether a file system is somewhere else. The one that mounts others when they
+/// are needed only looks like that.
+fn is_share(flags: u32, kind: &[u8]) -> bool {
+    flags & libc::MNT_LOCAL.unsigned_abs() == 0 && kind != b"autofs"
+}
+
+/// Some file systems say 1970 when they do not know.
+fn known(born: Moment) -> Option<Moment> {
+    Some(born).filter(|&born| born > 0)
 }
 
 /// The bytes of a field before its first zero.
@@ -193,7 +247,7 @@ fn entry(record: &[u8]) -> Option<Result<Entry<'_>>> {
         names: 1,
         bytes: 0,
         can_share: false,
-        born: Some(born),
+        born: known(born),
         modified,
         changed,
     };
@@ -226,7 +280,7 @@ pub(crate) fn shared_bytes(directory: BorrowedFd<'_>, entry: &Entry<'_>) -> u64 
 }
 
 /// Finds the files on a disk that are deleted and still open.
-pub(crate) fn deleted(device: u64) -> AllDeleted {
+fn deleted(device: u64) -> AllDeleted {
     let mut open = Vec::new();
     let mut is_complete = true;
     for number in calls::processes() {
@@ -275,6 +329,17 @@ mod tests {
     }
 
     const COMMON: u32 = calls::ALWAYS | calls::ERROR;
+
+    #[test]
+    fn knows_the_shares() {
+        assert!(is_share(0, b"smbfs"));
+        assert!(!is_share(0, b"autofs"));
+        assert!(!is_share(libc::MNT_LOCAL.unsigned_abs(), b"apfs"));
+        let mounts = calls::mounts();
+        let is_root = |mount: &&libc::statfs| text(&mount.f_mntonname) == b"/";
+        let root = mounts.iter().find(is_root).unwrap();
+        assert!(!is_share(root.f_flags, &text(&root.f_fstypename)));
+    }
 
     #[test]
     fn reads_a_record() {

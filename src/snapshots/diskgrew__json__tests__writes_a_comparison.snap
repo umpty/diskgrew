@@ -11,11 +11,13 @@ expression: "with(compared_disk, written)"
     "files_then": 450000000000,
     "open": [],
     "rest": -6000000000,
-    "rest_then": 1000000000
+    "rest_then": 1000000000,
+    "unknown": []
   },
   "at": "2026-12-27T12:00:00Z",
   "basis": "snapshot",
   "disk": {
+    "compresses": false,
     "free": 11000000000,
     "size": 500000000000,
     "used": 489000000000,
@@ -110,6 +112,7 @@ expression: "with(compared_disk, written)"
   ],
   "other_disks": [],
   "path": "/",
+  "same_disk": [],
   "shared": 0,
   "shrank": {
     "bytes": 16000000000,

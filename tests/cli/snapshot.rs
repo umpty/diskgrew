@@ -55,7 +55,7 @@ fn the_second_run_compares_with_the_first() {
         &format!(" new  {root}/new/b\n"),
         &format!(" 2.0 MB -> 7.1 MB  {root}/log/debug\n"),
         &format!("  gone  {root}/old/a\n"),
-        &format!("\nMoved, and not counted\n  4.0 MB  {root}/data -> {root}/moved\n"),
+        &format!("\nMoved, and not counted\n  4.0 MB  {root}/data\n          to {root}/moved\n"),
     ] {
         assert!(text.contains(line), "{line}{text}");
     }
@@ -190,6 +190,36 @@ fn a_damaged_snapshot_is_told_and_not_used() {
         run.stderr
     );
     assert_eq!(fs::read(file).unwrap(), b"diskgrew snapshot 9\n");
+}
+
+#[test]
+fn a_snapshot_with_an_unreadable_start_is_told_by_every_run_it_concerns() {
+    let tree = Tree::new();
+    tree.write("in/a", 1);
+    tree.write("other/a", 1);
+    let inside = tree.path("in");
+    let other = tree.path("other");
+    tree.run(&["--quiet", inside.to_str().unwrap()]);
+    let file = &tree.snapshots()[0];
+    let content = fs::read(file).unwrap();
+    for (start, reason) in [
+        (&b"diXkgrew snapshot 1\n"[..], "damaged"),
+        (b"diskgrew snapshot 2\n", "made by a newer diskgrew"),
+    ] {
+        fs::write(file, [start, &content[start.len()..]].concat()).unwrap();
+        let line = format!(": {reason}\n");
+        for arguments in [
+            &["--no-save"][..],
+            &["--quiet"],
+            &["--since", "last", "--no-save"],
+        ] {
+            let run = tree.run(&[arguments, &[inside.to_str().unwrap()]].concat());
+            assert_ne!(run.code, Some(0), "{arguments:?}");
+            assert!(run.stderr.contains(&line), "{arguments:?} {}", run.stderr);
+        }
+        let run = tree.run(&["--no-save", other.to_str().unwrap()]);
+        assert_eq!((run.code, run.stderr.as_str()), (Some(0), ""));
+    }
 }
 
 #[test]

@@ -16,7 +16,7 @@ runs the lint, tests and audit of CI. `make fmt` formats. A change is ready when
 
 ## Tests on real disks
 
-`tests/disks.sh` makes ext4, XFS and btrfs in files, mounts them and compares the answers with `du`, `df` and `/proc`. It needs root on Linux: in a container with `--privileged`, or on a machine that is made for it. `tests/disks-macos.sh` does the same with disk images on macOS. The workflow `disks` runs both and measures the budgets, on macOS only when it is started by hand.
+`tests/disks.sh` makes ext4, XFS and btrfs in files, mounts them and compares the answers with `du`, `df` and `/proc`. `tests/surroundings.sh` tries what goes wrong around the program: other volumes, shares that do not answer, disks that take the place of another, wrong clocks. Both need root on Linux: in a container with `--privileged`, or on a machine that is made for it. `tests/disks-macos.sh` does the same with disk images on macOS. The workflow `disks` runs both and measures the budgets, on macOS only when it is started by hand.
 
 ## Deviations
 
