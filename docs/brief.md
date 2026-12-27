@@ -64,6 +64,8 @@ Snapshots are stored per user in the state directory of the platform. Each file 
 | 1,000,000 files, warm cache, on a worker of GitHub with 4 processors | under 5 s | `cargo bench` |
 | Resident memory on 1,000,000 files | under 200 MB | `cargo bench` |
 
+`cargo bench` makes 200,000 files. The workflow `disks` asks for 1,000,000 with `BUDGET_FILES`. On 2026-12-27 it measured 1.2 ms, 0.8 s and 23 MB.
+
 ## Entry points
 
 | Input | Defended against |

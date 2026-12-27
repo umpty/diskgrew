@@ -365,6 +365,23 @@ mod tests {
         assert_eq!(read(&file[..]).unwrap(), (header(), tree()));
     }
 
+    /// The header and tree above, as each version wrote them.
+    const FILES: &[&[u8]] = &[include_bytes!("../tests/formats/1.snapshot")];
+
+    #[test]
+    fn reads_the_files_of_every_version() {
+        for &file in FILES {
+            assert_eq!(read(file).unwrap(), (header(), tree()));
+        }
+    }
+
+    #[test]
+    #[ignore = "writes the file for a new version"]
+    fn write_the_file_of_this_version() {
+        let path = format!("tests/formats/{VERSION}.snapshot");
+        std::fs::write(path, write(&header(), &tree()).unwrap()).unwrap();
+    }
+
     #[test]
     fn a_newer_version_is_not_called_damaged() {
         assert!(matches!(
