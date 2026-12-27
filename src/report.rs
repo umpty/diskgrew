@@ -378,20 +378,19 @@ impl Report<'_> {
             .iter()
             .map(|problem| &problem.path[..])
             .collect();
-        self.about(&paths, "Could not read")
+        self.about(&paths, |number| format!("Could not read {number}"))
     }
 
     fn uncompared(&self) -> Option<String> {
         let paths: Vec<&[u8]> = self.unknown().iter().map(|path| &path[..]).collect();
-        self.about(
-            &paths,
-            "Not counted, because it could be read only then or only now:",
-        )
+        self.about(&paths, |number| {
+            format!("Could not compare {number} that only one of the two runs could read")
+        })
     }
 
-    fn about(&self, paths: &[&[u8]], what: &str) -> Option<String> {
+    fn about(&self, paths: &[&[u8]], what: impl Fn(String) -> String) -> Option<String> {
         let number = count(paths.len() as u64, "directory", "directories");
-        (!paths.is_empty()).then(|| format!("{what} {number}: {}", self.names(paths)))
+        (!paths.is_empty()).then(|| format!("{}: {}", what(number), self.names(paths)))
     }
 
     fn names(&self, paths: &[&[u8]]) -> String {
@@ -464,3 +463,6 @@ pub(crate) fn reason(problem: &Problem) -> String {
         Reason::TooMany => "too many directories".to_owned(),
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

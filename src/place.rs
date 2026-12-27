@@ -43,6 +43,15 @@ impl Place {
         })
     }
 
+    /// A directory that is called something else, for tests of what is written.
+    #[cfg(test)]
+    pub(crate) fn called(name: &str) -> Self {
+        let mut place = Self::find(&std::env::temp_dir()).unwrap();
+        place.path = name.into();
+        place.read = name.into();
+        place
+    }
+
     pub(crate) fn path(&self) -> &[u8] {
         self.path.as_os_str().as_bytes()
     }

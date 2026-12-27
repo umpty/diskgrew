@@ -341,3 +341,26 @@ fn compared(place: &Place, exact: &Exact) -> Answer {
         unknown: exact.unknown.iter().map(|path| full(place, path)).collect(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::tests::{compared_disk, estimated_disk, with};
+
+    fn written(report: &Report<'_>) -> String {
+        let mut out = Vec::new();
+        super::report(report, &mut out).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        serde_json::to_string_pretty(&json).unwrap()
+    }
+
+    #[test]
+    fn writes_an_estimate() {
+        insta::assert_snapshot!(with(estimated_disk, written));
+    }
+
+    #[test]
+    fn writes_a_comparison() {
+        insta::assert_snapshot!(with(compared_disk, written));
+    }
+}
