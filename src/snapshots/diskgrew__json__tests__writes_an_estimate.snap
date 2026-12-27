@@ -34,7 +34,16 @@ expression: "with(estimated_disk, written)"
         "program": "tail"
       }
     ],
-    "rest": 9999999000
+    "rest": 9999999000,
+    "unknown": [
+      {
+        "path": "/images/a"
+      }
+    ]
+  },
+  "ahead": {
+    "bytes": 6000,
+    "files": 1
   },
   "at": "2026-12-27T12:00:00Z",
   "basis": "file_times",
@@ -56,6 +65,7 @@ expression: "with(estimated_disk, written)"
     ]
   },
   "disk": {
+    "compresses": false,
     "free": 11000000000,
     "size": 500000000000,
     "used": 489000000000,
@@ -99,11 +109,28 @@ expression: "with(estimated_disk, written)"
     }
   ],
   "path": "/",
-  "renamed": {
-    "bytes": 7000,
-    "files": 2
-  },
+  "same_disk": [
+    {
+      "path": "/volume"
+    }
+  ],
   "shared": 3000000000,
   "since": "2026-12-20T12:00:00Z",
+  "unclear": {
+    "bytes": 7000,
+    "elsewhere": {
+      "bytes": 0,
+      "files": 0
+    },
+    "files": 2,
+    "rows": [
+      {
+        "bytes": 7000,
+        "files": 2,
+        "path": "/srv/image",
+        "rest": false
+      }
+    ]
+  },
   "unreadable": []
 }

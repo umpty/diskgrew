@@ -352,6 +352,14 @@ fn a_part_of_a_tree_is_a_tree() {
     assert_eq!(part.directories[0].inode, world.names["a/b"]);
     assert_eq!(part.path(1), b"c");
     assert_eq!((part.files.len(), part.links.len()), (1, 1));
+    let mut mounted = tree.clone();
+    let b = mounted
+        .directories
+        .iter()
+        .position(|directory| *directory.name == *b"b");
+    mounted.directories[b.unwrap()].state = State::Mount;
+    assert_eq!(mounted.below(b"a/b"), None);
+    assert_eq!(mounted.below(b"a/b/c"), None);
     assert_eq!(tree.below(b"a/large"), None);
     assert_eq!(tree.below(b""), None);
 }

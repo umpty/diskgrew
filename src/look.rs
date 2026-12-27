@@ -13,7 +13,7 @@ use crate::cli::{Failure, INCOMPLETE, KILLED_BY_SIGNAL, Look, complain};
 use crate::compare::{Comparison, Direction, History, compare};
 use crate::estimate::{Age, Recent};
 use crate::json;
-use crate::past::{Past, Snapshots};
+use crate::past::{Past, Snapshots, refuse};
 use crate::place::Place;
 use crate::progress::Progress;
 use crate::report::{self, Account, Answer, Estimate, Exact, ExactRows, Report, Then};
@@ -21,7 +21,7 @@ use crate::rows::{self, Limits, Rows, choose};
 use crate::scan::{Scan, scan};
 use crate::snapshot::Header;
 use crate::store::Store;
-use crate::system;
+use crate::system::{Other, Space};
 use crate::text::{escape, size};
 use crate::tree::{Moment, ROOT, Sum, Tree};
 use crate::when::{self, local};
@@ -48,7 +48,14 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
     let progress = Progress::start(!look.quiet);
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
     let threads = processors.min(MOST_THREADS);
-    let scan = scan(&place.directory, &place.disk, since, threads, &progress);
+    let scan = scan(
+        &place.directory,
+        &place.disk,
+        since,
+        now,
+        threads,
+        &progress,
+    );
     drop(progress);
     let scan = scan.map_err(cannot_read)?;
     if let [problem, ..] = &scan.problems[..]
@@ -67,24 +74,19 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         .disk
         .space(place.directory.as_fd())
         .map_err(|error| cannot_read(error.into()))?;
-    // Only for a whole disk do its files and its numbers have to agree.
-    let account = place.disk.is_whole().then(|| Account {
-        used: space.used,
-        files: scan.tree.total(),
-        deleted: system::deleted(scan.device),
-        then: past.as_ref().map(|(header, _)| Then {
-            used: header.space.used,
-            files: header.files,
-            deleted: header.deleted,
-        }),
-    });
+    let account = account(
+        &place,
+        &space,
+        &scan,
+        past.as_ref().map(|(header, _)| header),
+    );
     let comparison = past.as_ref().map(|(_, tree)| compare(tree, &scan.tree));
     let answer = if let (Some(comparison), Some((header, _))) = (&comparison, &past) {
         Answer::Exact(exact(&place, comparison, header, &scan, look))
     } else {
         Answer::Estimate(estimate(&scan, snapshots.closest(since, now, &place), look))
     };
-    let others = scan.others.iter().map(|path| &path[..]);
+    let (others, same_disk) = others(&place, &scan);
     let report = Report {
         place: &place,
         space,
@@ -94,9 +96,8 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         account,
         shared: scan.shared,
         problems: &scan.problems,
-        others: others
-            .filter(|path| place.disk.is_worth_naming(path))
-            .collect(),
+        others,
+        same_disk,
     };
     let is_complete = report.is_complete();
     let written = if look.quiet {
@@ -110,12 +111,13 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
     let deleted = report
         .account
         .as_ref()
-        .map_or(0, |account| account.deleted.bytes());
+        .and_then(|account| account.deleted.known());
     drop(report);
     drop(comparison);
     let header = Header {
         path: place.path().to_vec(),
         at: now,
+        disk: place.disk.id().unwrap_or_default().to_vec(),
         space,
         inode: scan.tree.directories[ROOT as usize].inode,
         birth: scan.tree.directories[ROOT as usize].birth,
@@ -124,13 +126,47 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
     };
     // Whoever reads the answer may have seen enough. The snapshot is for the
     // next run.
-    let is_saved = look.no_save || save(store.as_ref(), &header, &scan.tree, look)?;
+    let is_saved =
+        look.no_save || can_be_used(&place) && save(store.as_ref(), &header, &scan.tree, look)?;
     written?;
     Ok(if is_complete && is_saved && is_what_was_asked {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(INCOMPLETE)
     })
+}
+
+/// Only for a whole disk do its files and its numbers have to agree.
+fn account(place: &Place, space: &Space, scan: &Scan, then: Option<&Header>) -> Option<Account> {
+    place.disk.has_account().then(|| Account {
+        used: space.used,
+        files: scan.tree.total(),
+        deleted: place.disk.deleted(scan.device),
+        then: then.map(|header| Then {
+            used: header.space.used,
+            files: header.files,
+            deleted: header.deleted,
+        }),
+    })
+}
+
+/// The places that were left out: those of other disks, and the full paths of
+/// those on this one.
+fn others<'a>(place: &Place, scan: &'a Scan) -> (Vec<&'a [u8]>, Vec<Vec<u8>>) {
+    let kind = |kind| {
+        let others = scan.others.iter().map(|path| &path[..]);
+        others
+            .filter(|path| place.disk.other(path) == kind)
+            .collect::<Vec<_>>()
+    };
+    let same_disk = kind(Other::SameDisk);
+    let mut same_disk: Vec<_> = same_disk.iter().map(|path| place.full(path)).collect();
+    if place.disk.has_account() {
+        same_disk.extend_from_slice(place.disk.volumes());
+    }
+    same_disk.sort();
+    same_disk.dedup();
+    (kind(Other::Disk), same_disk)
 }
 
 fn write(report: &Report<'_>, look: &Look) -> io::Result<()> {
@@ -141,6 +177,19 @@ fn write(report: &Report<'_>, look: &Look) -> io::Result<()> {
         report.text(&mut out)?;
     }
     out.flush()
+}
+
+/// Whether a later run can know that a snapshot is of this disk. Another one
+/// that is mounted in its place would otherwise look like growth and loss.
+fn can_be_used(place: &Place) -> bool {
+    let can_be_used = place.can_be_recognised();
+    if !can_be_used {
+        complain(
+            &"no snapshot was saved: this disk has no identifier and no time of birth, so a \
+              later run could take another disk for it",
+        );
+    }
+    can_be_used
 }
 
 /// Returns whether there is a new snapshot. A signal that comes while it is
@@ -241,7 +290,8 @@ fn estimate(scan: &Scan, snapshot: Option<Moment>, look: &Look) -> Estimate {
     Estimate {
         new: rows(Age::New, |recent| recent.new),
         changed: rows(Age::Changed, |recent| recent.changed),
-        renamed: scan.renamed,
+        unclear: rows(Age::Unclear, |recent| recent.unclear),
+        ahead: scan.ahead,
         has_births: scan.has_births,
         snapshot,
     }
@@ -279,8 +329,7 @@ pub(crate) fn list(is_json: bool) -> Result<ExitCode, Failure> {
     }
     out.flush()?;
     for (file, error) in &listed.unusable {
-        let file = escape(file.as_os_str().as_bytes());
-        complain(&format!("cannot use the snapshot {file}: {error}"));
+        refuse(file, error);
     }
     if listed.snapshots.is_empty() && !is_json {
         complain(&"there are no snapshots yet");

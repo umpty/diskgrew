@@ -29,6 +29,7 @@ struct Json {
     account: Option<Account>,
     unreadable: Vec<Unreadable>,
     other_disks: Vec<Path>,
+    same_disk: Vec<Path>,
 }
 
 #[derive(Serialize)]
@@ -38,7 +39,8 @@ enum Answer {
         new: Section<EstimatedRow>,
         changed: Section<EstimatedRow>,
         births_known: bool,
-        renamed: Files,
+        unclear: Section<EstimatedRow>,
+        ahead: Files,
     },
     Exact {
         disk_then: Space,
@@ -63,6 +65,7 @@ struct Disk {
     #[serde(flatten)]
     space: Space,
     whole: bool,
+    compresses: bool,
 }
 
 #[derive(Serialize)]
@@ -75,7 +78,7 @@ struct Space {
 #[derive(Serialize)]
 struct Account {
     files: u64,
-    deleted: u64,
+    deleted: Option<u64>,
     rest: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     files_then: Option<u64>,
@@ -85,6 +88,7 @@ struct Account {
     rest_then: Option<i64>,
     open: Vec<Open>,
     all_processes: bool,
+    unknown: Vec<Path>,
 }
 
 #[derive(Serialize)]
@@ -214,13 +218,19 @@ pub(crate) fn report(report: &Report<'_>, out: &mut impl Write) -> io::Result<()
         basis,
         disk: Disk {
             space: report.space.into(),
-            whole: place.disk.is_whole(),
+            whole: place.disk.is_whole() && report.same_disk.is_empty(),
+            compresses: place.disk.hides_compression(),
         },
         answer,
         shared: report.shared,
         account: report.account.as_ref().map(account),
         unreadable: unreadable.collect(),
         other_disks: report.others.iter().map(|path| full(place, path)).collect(),
+        same_disk: report
+            .same_disk
+            .iter()
+            .map(|path| path[..].into())
+            .collect(),
     };
     line(&json, out)
 }
@@ -255,13 +265,19 @@ fn account(account: &report::Account) -> Account {
     let then = account.then.as_ref();
     Account {
         files: account.files,
-        deleted: account.deleted.bytes(),
+        deleted: account.deleted.known(),
         rest: account.rest(),
         files_then: then.map(|then| then.files),
-        deleted_then: then.map(|then| then.deleted),
+        deleted_then: then.and_then(|then| then.deleted),
         rest_then: account.rest_then(),
         open: open.collect(),
         all_processes: account.deleted.is_complete,
+        unknown: account
+            .deleted
+            .unknown
+            .iter()
+            .map(|path| path[..].into())
+            .collect(),
     }
 }
 
@@ -294,7 +310,8 @@ fn estimated(place: &Place, estimate: &Estimate) -> Answer {
         new: section(&estimate.new),
         changed: section(&estimate.changed),
         births_known: estimate.has_births,
-        renamed: estimate.renamed.into(),
+        unclear: section(&estimate.unclear),
+        ahead: estimate.ahead.into(),
     }
 }
 

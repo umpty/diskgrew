@@ -43,9 +43,9 @@ pub(crate) struct Scan {
     pub(crate) recent: Vec<Recent>,
     /// The same for each large file of the tree.
     pub(crate) ages: Vec<Age>,
-    /// Files that kept their content, as far as their times tell.
-    pub(crate) renamed: Sum,
-    /// How much of the large new files other files share.
+    /// Files with a time that has yet to come.
+    pub(crate) ahead: Sum,
+    /// How much of the large new and changed files other files share.
     pub(crate) shared: u64,
     /// Whether every file that matters has a time of birth.
     pub(crate) has_births: bool,
@@ -78,6 +78,9 @@ struct Found {
     here: Recent,
     numbers: Numbers,
     lacks_births: bool,
+    ahead: Sum,
+    /// Files with something mounted on them, with their paths.
+    mounts: Vec<Vec<u8>>,
     /// The inode, age and shared bytes of large files.
     sharing: Vec<(u64, Age, u64)>,
 }
@@ -109,11 +112,12 @@ pub(crate) fn scan(
     root: &OwnedFd,
     disk: &Disk,
     since: Moment,
+    now: Moment,
     threads: usize,
     progress: &Progress,
 ) -> std::io::Result<Scan> {
     let stat = fstat(root)?;
-    let clock = Clock::new(since, disk.births());
+    let clock = Clock::new(since, disk.births(), now);
     let mut shared = Shared {
         waiting: vec![(ROOT, 0)],
         ..Shared::default()
@@ -223,7 +227,9 @@ impl Pool<'_> {
         let result = lister.list(self.disk, directory.as_fd(), path, |entry| {
             if entry.kind != Kind::File {
                 found.directory(entry, index, self.device, self.clock);
-            } else if !entry.is_mount {
+            } else if entry.is_mount {
+                found.mounts.push(join(path, entry.name));
+            } else {
                 found.file(entry, index, self.clock);
                 let age = self.clock.age(entry);
                 if entry.can_share && entry.bytes >= LARGE && age != Age::Old {
@@ -269,6 +275,9 @@ impl Found {
     fn file(&mut self, entry: &Entry<'_>, directory: Index, clock: Clock) {
         self.numbers.see(entry, clock);
         let age = clock.age(entry);
+        if clock.is_ahead(entry) {
+            self.ahead += Sum::file(entry.bytes);
+        }
         self.lacks_births |= age != Age::Old && entry.born.is_none();
         let is_large = entry.bytes >= LARGE;
         if entry.names > 1 {
@@ -359,7 +368,8 @@ impl Shared {
             here.state = State::Unreadable;
         }
         let recent = std::mem::take(&mut found.here);
-        self.scan.renamed += recent.renamed;
+        self.scan.ahead += std::mem::take(&mut found.ahead);
+        self.scan.others.append(&mut found.mounts);
         self.scan.recent[index as usize].merge(recent);
         if let Some(reason) = reason {
             self.scan.problems.push(Problem { path, reason });
@@ -393,9 +403,6 @@ fn finish(shared: Shared, clock: Clock) -> Scan {
             let age = numbers.decide(name.age, name.inode);
             let sum = Sum::file(name.bytes);
             scan.recent[name.directory as usize].add(age, sum);
-            if age == Age::Renamed {
-                scan.renamed += sum;
-            }
             scan.tree.links.push(Link {
                 directory: name.directory,
                 inode: name.inode,
@@ -407,20 +414,15 @@ fn finish(shared: Shared, clock: Clock) -> Scan {
         let age = numbers.decide(doubt.age, doubt.inode);
         let sum = Sum::file(doubt.bytes);
         scan.recent[doubt.directory as usize].add(age, sum);
-        if age == Age::Renamed {
-            scan.renamed += sum;
-        }
     }
     for (file, age) in scan.tree.files.iter().zip(&mut scan.ages) {
         *age = numbers.decide(*age, file.inode);
-        if *age == Age::Renamed {
-            scan.renamed += Sum::file(file.bytes);
-        }
     }
     // A file with several names is in the list once for each.
     sharing.sort_by_key(|&(inode, ..)| inode);
     sharing.dedup_by_key(|&mut (inode, ..)| inode);
-    sharing.retain(|&(inode, age, _)| numbers.decide(age, inode) == Age::New);
+    sharing
+        .retain(|&(inode, age, _)| matches!(numbers.decide(age, inode), Age::New | Age::Changed));
     scan.shared = sharing.iter().map(|&(.., bytes)| bytes).sum();
     scan.has_births |= clock.is_ordered();
     scan.problems
@@ -463,7 +465,7 @@ mod tests {
             root: &place.directory,
             device: device(&fstat(&place.directory).unwrap()),
             disk: &place.disk,
-            clock: Clock::new(0, place.disk.births()),
+            clock: Clock::new(0, place.disk.births(), 0),
             progress,
             shared: Mutex::default(),
             changed: Condvar::new(),
@@ -507,7 +509,7 @@ mod tests {
             modified: 10,
             changed: 10,
         };
-        let clock = Clock::new(0, crate::system::Births::Claimed);
+        let clock = Clock::new(0, crate::system::Births::Claimed, 100);
         let mut shared = Shared::default();
         let mut found = Found::default();
         for (kind, is_mount, device) in [
@@ -531,7 +533,7 @@ mod tests {
 
     #[test]
     fn stops_where_directories_are_too_deep() {
-        let clock = Clock::new(0, crate::system::Births::Claimed);
+        let clock = Clock::new(0, crate::system::Births::Claimed, 100);
         let mut found = Found::default();
         let entry = Entry {
             name: b"name",

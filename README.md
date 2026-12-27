@@ -36,12 +36,12 @@ New files, 52.6 GB
 Changed files, grew by at most 6.2 GB
   6.2 GB  41 files  /srv/log/journal
 
-Deleted, and still open in a program, 9.6 GB
+Deleted, and still in use by a program, 9.6 GB
   9.6 GB  sleep, process 51148
 
 Used, 470.7 GB
   461.1 GB  in files
-    9.6 GB  in deleted files that are open
+    9.6 GB  in deleted files that are in use
     2.1 MB  in no file: snapshots, the file system itself, or not readable
 diskgrew: saved a snapshot of 26.2 kB
 ```
@@ -63,11 +63,12 @@ Shrank, 12.8 GB
    -4.0 kB        in other places
 
 Moved, and not counted
-  386.5 GB  /srv/backup -> /srv/archive/backup
+  386.5 GB  /srv/backup
+            to /srv/archive/backup
 
 Used, 477.2 GB, +6.5 GB
   477.2 GB  +16.1 GB  in files
-       0 B   -9.6 GB  in deleted files that are open
+       0 B   -9.6 GB  in deleted files that are in use
     2.1 MB      +0 B  in no file: snapshots, the file system itself, or not readable
 diskgrew: saved a snapshot of 28.3 kB
 ```
@@ -94,9 +95,14 @@ To have a snapshot of every day, add a line like this to the crontab of root, wi
 
 - Sizes are what files take on the disk, not how long they are. Units are powers of 1000.
 - A file with several names counts once. Other disks below the path are not entered, and named.
-- An estimate knows new files from the time of birth that the file system records. A file that only changed is counted apart, because nobody can tell by how much it grew.
-- For a whole disk, the last part of the answer explains what is used: what is in files, what is in deleted files that a program still has open, and what is in no file, such as snapshots of the file system. Growth that is in no file is named instead of missing.
-- Copies on APFS, btrfs and XFS can share what they take, and each counts in full. On APFS the answer says how much of the new files is shared. On the others it only shows in the last part, as less than nothing.
+- An estimate knows new files from the time of birth that the file system records. A file that only changed is counted apart, because nobody can tell by how much it grew. So is a file that seems to have only a new name, owner or permissions: `cp -p` and `rsync -t` put an old date back after they wrote, and nothing tells the two apart.
+- An estimate of a directory does not know what was moved into it from elsewhere on the disk. It says so. A comparison with a snapshot does.
+- For a whole disk, the last part of the answer explains what is used: what is in files, what is in deleted files that a program still has open or in memory, and what is in no file that was seen. That can be snapshots, the file system itself, what could not be read, files below a mount that hides them, and on macOS deleted files that are only in memory. Growth there is named instead of missing.
+- On btrfs the used space is that of all volumes together, and only the one you name is read. The others that are mounted are named. Run `diskgrew` on each of them, or on the mounted top of the disk.
+- btrfs tells the size of files from before their compression. The answer says so when the disk is mounted that way.
+- Copies on APFS, btrfs and XFS can share what they take, and each counts in full. On APFS the answer says how much of the new and changed files is shared. On the others it only shows in the last part, as less than nothing.
+- A snapshot is only used when it is certainly of the same disk, by the identifier of the disk or the time of birth of its root. On a disk with neither, such as a FAT disk on a system without udev, no snapshot is saved.
+- A disk that is mounted below the path is never asked for anything, so a network share that does not answer holds nothing up. On macOS that means that deleted files in use are not looked for while a share is mounted, and the answer says so.
 - A directory that could not be read, then or now, counts for nothing and is named. The exit code is then 3. On macOS that happens with mail, photos and more until the terminal has Full Disk Access in the settings of the system, also with `sudo`.
 
 ### Speed

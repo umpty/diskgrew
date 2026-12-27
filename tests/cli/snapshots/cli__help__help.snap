@@ -46,18 +46,24 @@ names counts once. Other disks below the path are left out.
 With --json, sizes are bytes and times are UTC:
   path, at, since     what is compared, at which moment, with which moment
   basis               snapshot, or file_times for an estimate
-  disk                size, free and used, and whole when the path holds all
-                      files of the disk
-  shared              how much of the new files from 1 MB is shared with other
-                      files, which is known on APFS only
+  disk                size, free and used, whole when the path holds all files
+  of
+                      the disk, and compresses when sizes are from before that
+  shared              how much of the new and changed files from 1 MB is shared
+                      with other files, which is known on APFS only
   account             for a whole disk, what is used: files, deleted for files
-                      that are deleted and open, and the rest, which is below 0
-                      when files share what they take. With a snapshot also as
-                      it
+                      that are deleted and in use, and the rest, which is below
+                      0
+                      when files share or are compressed. With a snapshot also
+                      as it
                       was then. open names the deleted files, and all_processes
-                      is false when you may not see those of other users
+                      is false when you may not see those of other users.
+                      unknown are deleted files that a loop device holds.
+                      deleted is null on macOS while a network share is mounted
   unreadable          path and reason of each directory that could not be read
   other_disks         where other disks are mounted, which are left out
+  same_disk           other volumes of this disk and second mounts of it, which
+                      are left out too
 With a snapshot:
   disk_then           size, free and used at that moment
   grew, shrank        bytes in total, rows with the places that hold most of it,
@@ -76,8 +82,11 @@ As an estimate:
   changed             the same for files that changed. They grew by at most this
   births_known        false when the disk does not record when a file was made.
                       New files are then in changed
-  renamed             files with a new name, owner or permissions only, in no
-                      sum
+  unclear             the same for files with only a new name, owner or
+                      permissions, or that a program gave their old time back
+  ahead               files with a time that is yet to come, after a wrong
+  clock.
+                      They count as changed or unclear, never as new
   A path that is not UTF-8 has its exact bytes in path_hex next to it.
 
 Examples:

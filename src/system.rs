@@ -14,7 +14,7 @@ mod platform;
 #[path = "system/macos.rs"]
 mod platform;
 
-pub(crate) use platform::{Disk, Lister, deleted, shared_bytes};
+pub(crate) use platform::{Disk, Lister, shared_bytes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -47,6 +47,44 @@ pub(crate) struct Entry<'a> {
     pub(crate) changed: Moment,
 }
 
+#[cfg(target_os = "linux")]
+impl<'a> Entry<'a> {
+    /// A name with something mounted on it, about which nothing was asked.
+    pub(crate) fn mount(name: &'a [u8], is_directory: bool) -> Self {
+        Self {
+            name,
+            kind: if is_directory {
+                Kind::Directory
+            } else {
+                Kind::File
+            },
+            is_mount: true,
+            device: 0,
+            inode: 0,
+            names: 1,
+            bytes: 0,
+            can_share: false,
+            born: None,
+            modified: 0,
+            changed: 0,
+        }
+    }
+}
+
+/// What is mounted at a place below the scanned path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    target_os = "macos",
+    expect(dead_code, reason = "macOS has only the first")
+)]
+pub(crate) enum Other {
+    Disk,
+    /// Another volume of the scanned disk, or a second mount of it.
+    SameDisk,
+    /// A window on the kernel, or memory.
+    NoDisk,
+}
+
 /// A file without a name that a program still has open. The disk gets its space
 /// back when the program closes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,9 +102,27 @@ pub(crate) struct AllDeleted {
     pub(crate) files: Vec<Deleted>,
     /// Whether every process could be asked.
     pub(crate) is_complete: bool,
+    /// Whether nobody was asked, because the answer may never come.
+    pub(crate) is_unasked: bool,
+    /// The old names of files that the system itself holds. Neither their size
+    /// nor their disk is known.
+    pub(crate) unknown: Vec<Vec<u8>>,
 }
 
 impl AllDeleted {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn unasked() -> Self {
+        Self {
+            is_unasked: true,
+            ..Self::default()
+        }
+    }
+
+    /// What they take together, when that was asked.
+    pub(crate) fn known(&self) -> Option<u64> {
+        (!self.is_unasked).then(|| self.bytes())
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
         self.files
             .iter()
@@ -81,7 +137,12 @@ impl AllDeleted {
         open.dedup_by_key(|(file, _)| *file);
         let mut files: Vec<Deleted> = open.into_iter().map(|(_, deleted)| deleted).collect();
         files.sort_by_key(|file| (std::cmp::Reverse(file.bytes), file.process));
-        Self { files, is_complete }
+        Self {
+            files,
+            is_complete,
+            is_unasked: false,
+            unknown: Vec::new(),
+        }
     }
 }
 
@@ -161,8 +222,13 @@ fn moment(seconds: i64, nanoseconds: i64) -> Moment {
 mod tests {
     use std::io::Write;
     use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
 
     use super::*;
+
+    fn found(path: &Path, device: u64) -> AllDeleted {
+        Disk::new(path, open(path).unwrap().as_fd()).deleted(device)
+    }
 
     #[test]
     fn finds_a_deleted_file_that_is_open() {
@@ -179,8 +245,8 @@ mod tests {
             ours.filter(|file| file.bytes == about.blocks() * 512)
                 .count()
         };
-        assert_eq!(ours(&deleted(about.dev())), 1);
-        assert_eq!(ours(&deleted(about.dev() + 1)), 0);
+        assert_eq!(ours(&found(&std::env::temp_dir(), about.dev())), 1);
+        assert_eq!(ours(&found(Path::new("/dev"), about.dev() + 1)), 0);
     }
 
     #[test]
@@ -191,9 +257,16 @@ mod tests {
         let file = std::fs::File::open(&path).unwrap();
         let about = file.metadata().unwrap();
         let bytes = about.blocks() * 512;
-        let found = deleted(about.dev()).files;
+        let found = found(tree.path(), about.dev()).files;
         let is_ours = |file: &Deleted| file.process == std::process::id() && file.bytes == bytes;
         assert!(!found.iter().any(is_ours));
+    }
+
+    #[test]
+    fn says_when_it_may_not_ask_every_process() {
+        // The first process belongs to root.
+        let all = found(Path::new("/"), 0);
+        assert_eq!(all.is_complete, rustix::process::geteuid().is_root());
     }
 
     #[test]

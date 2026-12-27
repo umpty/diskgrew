@@ -222,16 +222,11 @@ impl Store {
             .into_iter()
             .map(|index| files[index])
             .collect();
-        let mut total = 0;
-        for saved in &snapshots {
-            if !surplus.contains(&saved.file) {
-                total += saved.bytes;
-                let is_newest = saved.header == *newest;
-                if total > MOST_BYTES && !is_newest {
-                    surplus.insert(&saved.file);
-                }
-            }
-        }
+        let left = snapshots
+            .iter()
+            .filter(|saved| !surplus.contains(&saved.file));
+        let sizes = left.map(|saved| (&saved.file, saved.bytes, saved.header == *newest));
+        surplus.extend(too_much(&sizes.collect::<Vec<_>>(), MOST_BYTES));
         for file in surplus {
             std::fs::remove_file(file)?;
         }
@@ -269,6 +264,35 @@ fn surplus(moments: &[Moment], days: usize, zone: &TimeZone) -> Vec<usize> {
         }
     }
     surplus
+}
+
+/// Which files do not fit, of which `files` holds the newest first, with their
+/// sizes and whether each was made just now. That one always stays.
+fn too_much<T: Copy>(files: &[(T, u64, bool)], most: u64) -> Vec<T> {
+    let mut total = 0_u64;
+    let mut surplus = Vec::new();
+    for &(file, bytes, is_new) in files {
+        total = total.saturating_add(bytes);
+        if total > most && !is_new {
+            surplus.push(file);
+        }
+    }
+    surplus
+}
+
+/// Whether a snapshot that cannot be read can be one of a path or of a directory
+/// above it, by the name of its file.
+pub(crate) fn may_be_of(file: &Path, path: &Path) -> bool {
+    let name = file
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let sum = name.split('-').nth(1);
+    let sum = sum.and_then(|sum| u32::from_str_radix(sum, 16).ok());
+    sum.is_none_or(|sum| {
+        path.ancestors()
+            .any(|path| checksum(path.as_os_str().as_encoded_bytes()) == sum)
+    })
 }
 
 /// The snapshot from around a moment.
@@ -314,6 +338,7 @@ mod tests {
             header: Header {
                 path: Vec::new(),
                 at,
+                disk: Vec::new(),
                 space: Space {
                     size: 0,
                     free: 0,
@@ -322,7 +347,7 @@ mod tests {
                 inode: 2,
                 birth: Birth(1),
                 files: 0,
-                deleted: 0,
+                deleted: None,
             },
             bytes: 0,
         }
@@ -376,6 +401,26 @@ mod tests {
         assert_eq!(kept(&moments, 2), [129, 128, 127, 116]);
         assert_eq!(kept(&moments[..2], 1), [129, 128]);
         assert_eq!(kept(&[], 1), [0; 0]);
+    }
+
+    #[test]
+    fn the_new_snapshot_stays_however_large_it_is() {
+        let files = [("late", 6, false), ("new", 9, true), ("old", 1, false)];
+        assert_eq!(too_much(&files, 10), ["old"]);
+        assert_eq!(too_much(&files, 5), ["late", "old"]);
+        assert_eq!(too_much(&files, 16), [""; 0]);
+    }
+
+    #[test]
+    fn the_name_of_a_file_tells_which_path_it_is_of() {
+        let file = |path: &str| format!("/s/12-{:08x}-7.snapshot", checksum(path.as_bytes()));
+        let may_be = |of: &str, path: &str| may_be_of(Path::new(&file(of)), Path::new(path));
+        assert!(may_be("/srv/a", "/srv/a") && may_be("/", "/srv/a"));
+        assert!(!may_be("/srv/a", "/srv") && !may_be("/home", "/srv"));
+        assert!(may_be_of(
+            Path::new("/s/renamed.snapshot"),
+            Path::new("/srv")
+        ));
     }
 
     fn located(environment: &[(&str, &str)], is_root: bool, ours: &[&str]) -> Option<String> {

@@ -19,7 +19,10 @@ const NAMED: usize = 3;
 pub(crate) struct Estimate {
     pub(crate) new: Rows,
     pub(crate) changed: Rows,
-    pub(crate) renamed: Sum,
+    /// Files whose times only tell of a new name, owner or permissions.
+    pub(crate) unclear: Rows,
+    /// Files with a time that has yet to come.
+    pub(crate) ahead: Sum,
     /// Whether files that are new can be told from files that changed.
     pub(crate) has_births: bool,
     /// The one that is closest to the moment that is asked about.
@@ -56,7 +59,7 @@ pub(crate) struct Account {
 pub(crate) struct Then {
     pub(crate) used: u64,
     pub(crate) files: u64,
-    pub(crate) deleted: u64,
+    pub(crate) deleted: Option<u64>,
 }
 
 impl Account {
@@ -70,7 +73,7 @@ impl Account {
         let then = self.then.as_ref()?;
         Some(difference(
             then.used,
-            then.files.saturating_add(then.deleted),
+            then.files.saturating_add(then.deleted.unwrap_or(0)),
         ))
     }
 }
@@ -94,11 +97,13 @@ pub(crate) struct Report<'a> {
     pub(crate) answer: Answer,
     /// Only for a whole disk.
     pub(crate) account: Option<Account>,
-    /// How much of the large new files other files share.
+    /// How much of the large new and changed files other files share.
     pub(crate) shared: u64,
     pub(crate) problems: &'a [Problem],
     /// Places below the path where another disk is mounted.
     pub(crate) others: Vec<&'a [u8]>,
+    /// Full paths of other volumes of this disk, and of second mounts of it.
+    pub(crate) same_disk: Vec<Vec<u8>>,
 }
 
 impl Report<'_> {
@@ -127,18 +132,29 @@ impl Report<'_> {
         if self.shared >= LARGE {
             writeln!(
                 out,
-                "\nOf the new files, {} is shared with other files and may take nothing",
+                "\nOf the new and changed files, {} is shared with other files and may take nothing",
                 size(self.shared)
             )?;
         }
+        if self.place.disk.hides_compression() {
+            writeln!(
+                out,
+                "\nThis disk compresses files, and tells their sizes from before that"
+            )?;
+        }
         if let Some(account) = &self.account {
-            Self::account(out, account)?;
+            self.account(out, account)?;
         }
         if let Some(line) = self.unreadable() {
             writeln!(out, "\n{line}")?;
         }
         if let Some(line) = self.uncompared() {
             writeln!(out, "\n{line}")?;
+        }
+        if !self.same_disk.is_empty() {
+            let places: Vec<&[u8]> = self.same_disk.iter().map(|path| &path[..]).collect();
+            let places = named(&places, <[u8]>::to_vec);
+            writeln!(out, "\nOther places on this disk, not counted: {places}")?;
         }
         if !self.others.is_empty() {
             writeln!(
@@ -154,14 +170,20 @@ impl Report<'_> {
         let Estimate {
             new,
             changed,
-            renamed,
+            unclear,
+            ahead,
             has_births,
             snapshot,
         } = estimate;
+        let unknown = if self.place.disk.is_whole() {
+            "counts as new, and what was deleted is not known."
+        } else {
+            "counts as new. What was deleted, or moved here from elsewhere on the disk, is not\n\
+             known."
+        };
         writeln!(
             out,
-            "\nSince {}, estimated from the times of the files. A file that was replaced\n\
-             counts as new, and what was deleted is not known.",
+            "\nSince {}, estimated from the times of the files. A file that was replaced\n{unknown}",
             local(self.since)
         )?;
         if let Some(snapshot) = snapshot {
@@ -186,12 +208,20 @@ impl Report<'_> {
             size(changed.total.bytes)
         )?;
         self.estimated_rows(out, changed, "")?;
-        if renamed.files > 0 {
+        if unclear.total.files > 0 {
             writeln!(
                 out,
-                "\nNot counted: {} in {} with a new name, owner or permissions only",
-                size(renamed.bytes),
-                count(renamed.files, "file", "files")
+                "\nChanged, or only renamed or given other permissions, grew by at most {}",
+                size(unclear.total.bytes)
+            )?;
+            self.estimated_rows(out, unclear, "")?;
+        }
+        if ahead.files > 0 {
+            writeln!(
+                out,
+                "\nThe clock was wrong: {} in {} has a time that is yet to come",
+                size(ahead.bytes),
+                count(ahead.files, "file", "files")
             )?;
         }
         Ok(())
@@ -269,14 +299,18 @@ impl Report<'_> {
             .map(|moved| {
                 let [from, to] =
                     [&moved.from, &moved.to].map(|path| escape(&self.place.full(path)));
-                [size(moved.bytes), format!("{from} -> {to}")]
+                // A name can hold any sign that would part the two.
+                [
+                    [size(moved.bytes), from],
+                    [String::new(), format!("to {to}")],
+                ]
             })
             .collect();
         if lines.is_empty() {
             return Ok(());
         }
         writeln!(out, "\nMoved, and not counted")?;
-        table(out, "", &lines)?;
+        table(out, "", lines.as_flattened())?;
         match exact.moved.len() - lines.len() {
             0 => Ok(()),
             more => writeln!(
@@ -287,7 +321,7 @@ impl Report<'_> {
         }
     }
 
-    fn account(out: &mut impl Write, account: &Account) -> io::Result<()> {
+    fn account(&self, out: &mut impl Write, account: &Account) -> io::Result<()> {
         let Account {
             used,
             files,
@@ -297,7 +331,7 @@ impl Report<'_> {
         if !deleted.files.is_empty() {
             writeln!(
                 out,
-                "\nDeleted, and still open in a program, {}",
+                "\nDeleted, and still in use by a program, {}",
                 size(deleted.bytes())
             )?;
             let mut lines: Vec<_> = deleted
@@ -320,6 +354,14 @@ impl Report<'_> {
             }
             table(out, "", &lines)?;
         }
+        if !deleted.unknown.is_empty() {
+            let files: Vec<&[u8]> = deleted.unknown.iter().map(|path| &path[..]).collect();
+            let files = named(&files, <[u8]>::to_vec);
+            writeln!(
+                out,
+                "\nDeleted, and held by a loop device, of unknown size: {files}"
+            )?;
+        }
         let change = |now: i64, then: Option<i64>| {
             then.map_or(String::new(), |then| signed(now.saturating_sub(then), "+"))
         };
@@ -331,37 +373,54 @@ impl Report<'_> {
             None => String::new(),
         };
         writeln!(out, "\nUsed, {}{used_change}", size(*used))?;
-        let gone = deleted.bytes();
         let asked = if deleted.is_complete {
             ""
         } else {
             ", as far as you may see"
         };
         let what = if rest < 0 {
-            "because files share what they take"
-        } else {
+            "because files are compressed or share what they take"
+        } else if self.same_disk.is_empty() {
             "in no file: snapshots, the file system itself, or not readable"
+        } else {
+            "in no file that was seen: other places on this disk, snapshots, or not readable"
+        };
+        let gone = deleted.known();
+        let gone_then = then.as_ref().and_then(|then| then.deleted);
+        // A change needs both sides.
+        let gone_change = match (gone, gone_then) {
+            (Some(now), Some(then)) => change(whole(now), Some(whole(then))),
+            _ => String::new(),
         };
         let lines = [
-            (
+            [
                 size(*files),
-                whole(*files),
-                then_whole(|then| then.files),
+                change(whole(*files), then_whole(|then| then.files)),
                 "in files".to_owned(),
-            ),
-            (
-                size(gone),
-                whole(gone),
-                then_whole(|then| then.deleted),
-                format!("in deleted files that are open{asked}"),
-            ),
-            (signed(rest, ""), rest, account.rest_then(), what.to_owned()),
+            ],
+            match gone {
+                Some(gone) => [
+                    size(gone),
+                    gone_change,
+                    format!("in deleted files that are in use{asked}"),
+                ],
+                None => [
+                    "?".to_owned(),
+                    gone_change,
+                    "in deleted files that are in use: not asked while a network share is mounted"
+                        .to_owned(),
+                ],
+            },
+            [
+                signed(rest, ""),
+                change(rest, account.rest_then()),
+                what.to_owned(),
+            ],
         ];
         if then.is_some() {
-            let lines = lines.map(|(size, now, then, what)| [size, change(now, then), what]);
             table(out, "", &lines)
         } else {
-            table(out, "", &lines.map(|(size, _, _, what)| [size, what]))
+            table(out, "", &lines.map(|[size, _, what]| [size, what]))
         }
     }
 
@@ -417,16 +476,18 @@ impl Report<'_> {
     }
 
     fn names(&self, paths: &[&[u8]]) -> String {
-        let names = paths
-            .iter()
-            .take(NAMED)
-            .map(|path| escape(&self.place.full(path)));
-        let mut text = names.collect::<Vec<_>>().join(", ");
-        if paths.len() > NAMED {
-            let _ = write!(text, " and {} more", paths.len() - NAMED);
-        }
-        text
+        named(paths, |path| self.place.full(path))
     }
+}
+
+/// The first few paths, and how many more there are.
+fn named(paths: &[&[u8]], full: impl Fn(&[u8]) -> Vec<u8>) -> String {
+    let names = paths.iter().take(NAMED).map(|path| escape(&full(path)));
+    let mut text = names.collect::<Vec<_>>().join(", ");
+    if paths.len() > NAMED {
+        let _ = write!(text, " and {} more", paths.len() - NAMED);
+    }
+    text
 }
 
 fn signed(bytes: i64, plus: &str) -> String {

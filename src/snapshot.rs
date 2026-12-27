@@ -26,14 +26,16 @@ pub(crate) struct Header {
     pub(crate) path: Vec<u8>,
     pub(crate) at: Moment,
     pub(crate) space: Space,
+    /// What tells the disk from every other. Empty when the system did not know.
+    pub(crate) disk: Vec<u8>,
     /// The inode and birth of the examined directory, which tell whether it is
     /// still the same one.
     pub(crate) inode: u64,
     pub(crate) birth: Birth,
     /// What all files take.
     pub(crate) files: u64,
-    /// What deleted files took that were still open.
-    pub(crate) deleted: u64,
+    /// What deleted files took that were still in use, when that was asked.
+    pub(crate) deleted: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +64,7 @@ pub(crate) fn write(header: &Header, tree: &Tree) -> io::Result<Vec<u8>> {
     let mut out = Writer(GzEncoder::new(file, Compression::fast()));
     out.bytes(&header.path)?;
     out.signed(header.at)?;
+    out.bytes(&header.disk)?;
     let Space { size, free, used } = header.space;
     for number in [
         size,
@@ -70,7 +73,7 @@ pub(crate) fn write(header: &Header, tree: &Tree) -> io::Result<Vec<u8>> {
         header.inode,
         header.birth.0.into(),
         header.files,
-        header.deleted,
+        header.deleted.map_or(0, |bytes| bytes.saturating_add(1)),
     ] {
         out.number(number)?;
     }
@@ -197,6 +200,7 @@ fn header<R: Read>(from: &mut Reader<R>) -> Result<Header, Unusable> {
     Ok(Header {
         path: from.bytes()?,
         at: from.signed()?,
+        disk: from.bytes()?,
         space: Space {
             size: from.number()?,
             free: from.number()?,
@@ -205,7 +209,7 @@ fn header<R: Read>(from: &mut Reader<R>) -> Result<Header, Unusable> {
         inode: from.number()?,
         birth: Birth(from.index()?),
         files: from.number()?,
-        deleted: from.number()?,
+        deleted: from.number()?.checked_sub(1),
     })
 }
 
@@ -310,6 +314,7 @@ mod tests {
         Header {
             path: b"/srv/a\xff".to_vec(),
             at: -5,
+            disk: b"id".to_vec(),
             space: Space {
                 size: 10,
                 free: 3,
@@ -318,7 +323,7 @@ mod tests {
             inode: 2,
             birth: Birth(7),
             files: 6,
-            deleted: 1,
+            deleted: Some(1),
         }
     }
 

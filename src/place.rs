@@ -56,11 +56,23 @@ impl Place {
         self.path.as_os_str().as_bytes()
     }
 
-    /// Whether the examined directory is the one that is described.
-    pub(crate) fn is_same(&self, inode: u64, birth: Birth) -> bool {
+    /// Whether the examined directory is certainly the one with this inode and
+    /// birth, on the disk with this identifier.
+    pub(crate) fn is_same(&self, disk: &[u8], inode: u64, birth: Birth) -> bool {
+        let own = Birth::from(self.disk.birth(self.directory.as_fd()));
         let is_same = |stat: rustix::fs::Stat| stat.st_ino == inode;
         rustix::fs::fstat(&self.directory).is_ok_and(is_same)
-            && Birth::from(self.disk.birth(self.directory.as_fd())) == birth
+            && own == birth
+            && match self.disk.id() {
+                Some(id) if !disk.is_empty() => id == disk,
+                // The root of a disk has the same inode on each one.
+                _ => own != Birth::default(),
+            }
+    }
+
+    /// Whether a later run can recognise this directory.
+    pub(crate) fn can_be_recognised(&self) -> bool {
+        self.disk.id().is_some() || self.disk.birth(self.directory.as_fd()).is_some()
     }
 
     /// Whether there is a file at a path below it now.
@@ -117,6 +129,34 @@ fn short_names(table: &[u8]) -> Names {
         .split(|&byte| byte == b'\n')
         .filter_map(line)
         .collect()
+}
+
+#[cfg(test)]
+mod identity {
+    use super::*;
+
+    #[test]
+    fn a_directory_is_only_the_same_when_that_is_certain() {
+        let tree = tempfile::tempdir().unwrap();
+        let mut place = Place::find(tree.path()).unwrap();
+        let inode = rustix::fs::fstat(&place.directory).unwrap().st_ino;
+        let birth = Birth::from(place.disk.birth(place.directory.as_fd()));
+        assert_ne!(birth, Birth::default());
+        for (id, disk, birth, is_same) in [
+            (Some("one"), "one", birth, true),
+            (Some("one"), "two", birth, false),
+            (Some("one"), "", birth, true),
+            (None, "one", birth, true),
+            (None, "", birth, true),
+            (None, "", Birth::default(), false),
+            (Some("one"), "one", Birth::default(), false),
+        ] {
+            place.disk.set_id(id);
+            let found = place.is_same(disk.as_bytes(), inode, birth);
+            assert_eq!(found, is_same, "{id:?} {disk} {birth:?}");
+        }
+        assert!(!place.is_same(b"", inode + 1, birth));
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

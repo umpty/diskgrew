@@ -89,7 +89,8 @@ for kind in ext4 xfs btrfs; do
   random "$disk/window/file" 2000000
   mounted=$(ask --since 1h)
   near "the sum with mounts" "$(jq .new.bytes <<< "$mounted")" "$(jq .new.bytes <<< "$answer")" 12288
-  is "the list of other disks" "$(jq -c '[.other_disks[].path]' <<< "$mounted")" "[\"$disk/again\",\"$disk/other\"]"
+  is "the list of other disks" "$(jq -c '[.other_disks[].path]' <<< "$mounted")" "[\"$disk/other\"]"
+  is "the list of places on this disk" "$(jq -c '[.same_disk[].path]' <<< "$mounted")" "[\"$disk/again\",\"$disk/window-file\"]"
   umount "$disk/again" "$disk/other" "$disk/window" "$disk/window-file"
 
   if [ "$kind" != ext4 ]; then
@@ -121,7 +122,7 @@ for kind in ext4 xfs btrfs; do
     random "$disk/volume/file" 3000000
     btrfs subvolume snapshot -r "$disk" "$disk/picture" > /dev/null
     answer=$(ask --since last)
-    is "the list of volumes" "$(jq -c '[.other_disks[].path]' <<< "$answer")" "[\"$disk/picture\",\"$disk/volume\"]"
+    is "the list of volumes" "$(jq -c '[.same_disk[].path]' <<< "$answer")" "[\"$disk/picture\",\"$disk/volume\"]"
   fi
   rm -r "$XDG_STATE_HOME"
   umount "$disk"
@@ -162,7 +163,11 @@ echo "$kind: fine"
 umount "$work/small"
 export XDG_STATE_HOME=$work/state
 kind="the whole disk"
-container=$(docker run --detach debian:stable-slim sh -c 'head -c 30000000 /dev/urandom > /large; exec 3>> /large; rm /large; exec sleep 600')
+docker rm --force diskgrew-image > /dev/null 2>&1 || true
+docker run --name diskgrew-image debian:stable-slim sh -c 'head -c 20000000 /dev/urandom > /of-image'
+docker commit diskgrew-image diskgrew-image > /dev/null
+docker rm diskgrew-image > /dev/null
+container=$(docker run --detach diskgrew-image sh -c 'head -c 30000000 /dev/urandom > /large; exec 3>> /large 4< /of-image; rm /large /of-image; exec sleep 600')
 until_is sleep docker exec "$container" cat /proc/1/comm
 sync -f /
 time "$program" --rows 15 /

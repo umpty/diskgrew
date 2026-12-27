@@ -86,6 +86,26 @@ pub(super) fn used_by_volume(mount: &CStr) -> Option<u64> {
     number(code, buffer)
 }
 
+/// The identifier of the volume that is mounted on `mount`.
+pub(super) fn id_of_volume(mount: &CStr) -> Option<Vec<u8>> {
+    let mut wanted = wanted(0, libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID, 0, 0);
+    let mut buffer = [0; 20];
+    // SAFETY: the path ends with a zero, the list is the structure that the call
+    // reads, and it writes at most the given length into the buffer.
+    let code = unsafe {
+        libc::getattrlist(
+            mount.as_ptr(),
+            from_mut(&mut wanted).cast(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            0,
+        )
+    };
+    let (length, id) = buffer.split_at(4);
+    let is_known = code == 0 && length == 20_u32.to_ne_bytes() && id != [0; 16];
+    is_known.then(|| id.to_vec())
+}
+
 /// How much of a file is not shared with any other.
 pub(super) fn private_bytes(directory: BorrowedFd<'_>, name: &CStr) -> Option<u64> {
     let mut wanted = wanted(0, 0, 0, 0);
@@ -114,6 +134,23 @@ fn number(code: libc::c_int, buffer: [u8; 12]) -> Option<u64> {
     let is_whole = code == 0 && length == 12_u32.to_ne_bytes();
     let number = number.first_chunk().copied().map(u64::from_ne_bytes);
     number.filter(|_| is_whole)
+}
+
+/// Every mounted file system, as the system remembers it. None of them is asked.
+pub(super) fn mounts() -> Vec<libc::statfs> {
+    // SAFETY: without a buffer the call only counts.
+    let count = unsafe { libc::getfsstat(null_mut(), 0, libc::MNT_NOWAIT) };
+    // More can be mounted between the two calls.
+    let room = usize::try_from(count).unwrap_or(0) + 16;
+    let mut mounts: Vec<libc::statfs> = Vec::with_capacity(room);
+    let size = libc::c_int::try_from(room * size_of::<libc::statfs>()).unwrap_or(0);
+    // SAFETY: the call writes at most the given length into the buffer, which
+    // has room for that much, and returns how many it wrote.
+    unsafe {
+        let count = libc::getfsstat(mounts.as_mut_ptr(), size, libc::MNT_NOWAIT);
+        mounts.set_len(usize::try_from(count).unwrap_or(0).min(room));
+    }
+    mounts
 }
 
 /// The numbers of all processes.
