@@ -15,9 +15,9 @@ const NEARLY_ALL: u64 = 80;
 const A_PART: u64 = 15;
 /// And together this much.
 const MOST_OF_IT: u64 = 60;
-/// What a place below this has of the total goes to the other places, in
-/// percent.
-const LITTLE: u64 = 1;
+/// A place with less than this part of what a row has on average goes to the
+/// other places.
+const LITTLE: u64 = 10;
 
 /// A file or directory with what is counted in it.
 #[derive(Debug, Clone, Copy)]
@@ -82,7 +82,8 @@ pub(crate) fn choose(directories: &[Place<'_>], files: &[Place<'_>], limits: Lim
     let Some(&total) = totals.first() else {
         return Rows::default();
     };
-    let is_shown = |sum: Sum| sum.bytes > 0 && is_part(sum.bytes, LITTLE, total.bytes);
+    let little = total.bytes / LITTLE / limits.rows.max(1) as u64;
+    let is_shown = |sum: Sum| sum.bytes > 0 && sum.bytes >= little;
     let children = Children::new(directories, &totals, files);
     let mut chosen = vec![Candidate {
         what: What::Directory(ROOT),
@@ -91,7 +92,7 @@ pub(crate) fn choose(directories: &[Place<'_>], files: &[Place<'_>], limits: Lim
         taken: 0,
         is_final: false,
     }];
-    while let Some(largest) = largest(&chosen, limits.depth) {
+    while let Some(largest) = largest(&chosen, limits.depth, is_shown) {
         let candidate = &chosen[largest];
         let What::Directory(index) = candidate.what else {
             chosen[largest].is_final = true;
@@ -159,11 +160,11 @@ pub(crate) fn choose(directories: &[Place<'_>], files: &[Place<'_>], limits: Lim
 }
 
 /// The row to divide next.
-fn largest(chosen: &[Candidate], deepest: usize) -> Option<usize> {
+fn largest(chosen: &[Candidate], deepest: usize, is_shown: impl Fn(Sum) -> bool) -> Option<usize> {
     let open = chosen
         .iter()
         .enumerate()
-        .filter(|(_, row)| !row.is_final && row.depth < deepest && row.sum.bytes > 0);
+        .filter(|(_, row)| !row.is_final && row.depth < deepest && is_shown(row.sum));
     // The first of two equal ones.
     open.max_by_key(|(index, row)| (row.sum.bytes, Reverse(*index)))
         .map(|(index, _)| index)

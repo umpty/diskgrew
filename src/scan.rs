@@ -449,3 +449,117 @@ fn one_each(names: Vec<Alias>, tree: &Tree) -> Vec<Alias> {
     }
     kept.into_values().collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use super::*;
+    use crate::place::Place;
+
+    fn pool<'a>(place: &'a Place, progress: &'a Progress) -> Pool<'a> {
+        Pool {
+            root: &place.directory,
+            device: device(&fstat(&place.directory).unwrap()),
+            disk: &place.disk,
+            clock: Clock::new(0, place.disk.births()),
+            progress,
+            shared: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
+    #[test]
+    fn leaves_a_directory_that_was_swapped_alone() {
+        let tree = tempfile::tempdir().unwrap();
+        fs::create_dir(tree.path().join("a")).unwrap();
+        fs::write(tree.path().join("a/file"), "x").unwrap();
+        symlink("a", tree.path().join("link")).unwrap();
+        let place = Place::find(tree.path()).unwrap();
+        let progress = Progress::start(false);
+        let pool = pool(&place, &progress);
+        let inode = fs::metadata(tree.path().join("a")).unwrap().ino();
+        let files = |path: &[u8], inode| {
+            let mut found = Found::default();
+            let result = pool.read(&mut Lister::new(), path, inode, 0, &mut found);
+            assert_eq!(result, Ok(()));
+            found.small.files
+        };
+        assert_eq!(files(b"a", inode), 1);
+        assert_eq!(files(b"a", inode + 1), 0);
+        assert_eq!(files(b"link", inode), 0);
+        assert_eq!(files(b"gone", inode), 0);
+    }
+
+    #[test]
+    fn enters_no_mount_and_nothing_in_the_cloud() {
+        let entry = |kind, is_mount, device| Entry {
+            name: b"name",
+            kind,
+            is_mount,
+            device,
+            inode: 5,
+            names: 2,
+            bytes: 4096,
+            can_share: false,
+            born: Some(10),
+            modified: 10,
+            changed: 10,
+        };
+        let clock = Clock::new(0, crate::system::Births::Claimed);
+        let mut shared = Shared::default();
+        let mut found = Found::default();
+        for (kind, is_mount, device) in [
+            (Kind::Directory, false, 1),
+            (Kind::Directory, true, 1),
+            (Kind::Directory, false, 2),
+            (Kind::CloudDirectory, false, 1),
+        ] {
+            found.directory(&entry(kind, is_mount, device), ROOT, 1, clock);
+        }
+        shared
+            .scan
+            .tree
+            .directories
+            .push(found.directories[0].clone());
+        shared.scan.recent.push(Recent::default());
+        shared.take(ROOT, 0, Vec::new(), Ok(()), &mut found);
+        assert_eq!(shared.waiting, [(1, 1)]);
+        assert_eq!(shared.scan.others, [b"name", b"name"]);
+    }
+
+    #[test]
+    fn stops_where_directories_are_too_deep() {
+        let clock = Clock::new(0, crate::system::Births::Claimed);
+        let mut found = Found::default();
+        let entry = Entry {
+            name: b"name",
+            kind: Kind::Directory,
+            is_mount: false,
+            device: 1,
+            inode: 5,
+            names: 2,
+            bytes: 0,
+            can_share: false,
+            born: None,
+            modified: 10,
+            changed: 10,
+        };
+        found.directory(&entry, ROOT, 1, clock);
+        let mut shared = Shared::default();
+        shared
+            .scan
+            .tree
+            .directories
+            .push(found.directories[0].clone());
+        shared.scan.recent.push(Recent::default());
+        shared.take(ROOT, DEEPEST, b"deep".to_vec(), Ok(()), &mut found);
+        assert_eq!(shared.waiting, []);
+        let problem = Problem {
+            path: b"deep".to_vec(),
+            reason: Reason::TooDeep,
+        };
+        assert_eq!(shared.scan.problems, [problem]);
+    }
+}

@@ -5,7 +5,7 @@ use std::io::{self, Write};
 
 use serde::Serialize;
 
-use crate::compare::Past;
+use crate::compare::History;
 use crate::place::Place;
 use crate::report::{self, Estimate, Exact, ExactRows, Report, reason};
 use crate::rows::Rows;
@@ -306,11 +306,11 @@ fn compared(place: &Place, exact: &Exact) -> Answer {
     let section = |ExactRows { rows, past }: &ExactRows| {
         let shown = rows.shown.iter().zip(past).map(|(row, &past)| {
             let (then, now) = match past {
-                Past::New(now) => (Some(0), Some(now)),
-                Past::Gone(then) => (Some(then), Some(0)),
-                Past::Changed(change) => (Some(change.then), Some(change.now)),
-                Past::WasSmall(now) => (None, Some(now)),
-                Past::IsSmall(then) => (Some(then), None),
+                History::New(now) => (Some(0), Some(now)),
+                History::Gone(then) => (Some(then), Some(0)),
+                History::Changed(change) => (Some(change.then), Some(change.now)),
+                History::WasSmall(now) => (None, Some(now)),
+                History::IsSmall(then) => (Some(then), None),
             };
             ExactRow {
                 path: full(place, &row.path),
@@ -318,8 +318,8 @@ fn compared(place: &Place, exact: &Exact) -> Answer {
                 rest: row.is_rest,
                 then,
                 now,
-                new: matches!(past, Past::New(_)),
-                gone: matches!(past, Past::Gone(_)),
+                new: matches!(past, History::New(_)),
+                gone: matches!(past, History::Gone(_)),
             }
         });
         Section {

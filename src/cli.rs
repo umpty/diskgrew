@@ -19,8 +19,9 @@ pub(crate) const KILLED_BY_SIGNAL: u8 = 128;
 const HELP: &str = "\
 Each run saves a snapshot, which holds the names and sizes of the directories and
 of the files from 1 MB. A run with a snapshot from around the moment that is asked
-about, off by at most a quarter of the time since then, compares with it. A run
-without one estimates from the times of the files. Kept are the last three
+about, off by at most a quarter of the time since then, compares with it. One of
+a directory above the path does too. A run without one estimates from the times
+of the files. Kept are the last three
 snapshots of a path and the last one of each day, and no more than 1 GB in total.
 
 Sizes are what files take on the disk, in units of 1000. A file with several
@@ -45,8 +46,9 @@ With a snapshot:
   grew, shrank        bytes in total, rows with the places that hold most of it,
                       and elsewhere with the sum of the other places. A row has
                       then and now in bytes, and new or gone. Both are false and
-                      then or now is null for a file that was or is under 1 MB.
-                      A row with rest leaves out what is in other rows
+                      then or now is null for a file that was or is under 1 MB,
+                      or that came from outside the path. A row with rest leaves
+                      out what is in other rows
   moved               bytes of what has another path, in no sum, and its path
                       in from and to
   unknown             directories that could be read only then or only now, in
@@ -119,7 +121,7 @@ pub(crate) struct Look {
     #[arg(long, value_name = "NUMBER")]
     pub(crate) depth: Option<u16>,
     /// Divide the growth over at most this many places
-    #[arg(long, value_name = "NUMBER", default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..))]
+    #[arg(long, value_name = "NUMBER", default_value_t = 10, value_parser = clap::value_parser!(u16).range(1..=1000))]
     pub(crate) rows: u16,
     /// Keep the last snapshot of this many days
     #[arg(long, value_name = "DAYS", default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..))]

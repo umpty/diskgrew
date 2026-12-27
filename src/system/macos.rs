@@ -256,3 +256,58 @@ pub(crate) fn deleted(device: u64) -> AllDeleted {
     }
     AllDeleted::new(open, is_complete)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record as the system writes it, with the name at the end.
+    fn record(common: u32, error: u32, kind: u32, flags: u32) -> Vec<u8> {
+        let mut parts = vec![common, 0, calls::MOUNT_STATUS, calls::NAMES, 0, error];
+        let place = 8 + 4 + 4 + 48 + 4 + 8 + 4;
+        parts.extend([place, 5, 7, kind]);
+        parts.extend([1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
+        parts.extend([flags, 99, 0, 1]);
+        let mut record: Vec<u8> = parts.iter().flat_map(|part| part.to_ne_bytes()).collect();
+        record.extend(b"name\0");
+        let length = u32::try_from(record.len() + 4).unwrap();
+        [&length.to_ne_bytes()[..], &record].concat()
+    }
+
+    const COMMON: u32 = calls::ALWAYS | calls::ERROR;
+
+    #[test]
+    fn reads_a_record() {
+        let record = record(COMMON, 0, calls::DIRECTORY, 0);
+        let entry = entry(&record).unwrap().unwrap();
+        assert_eq!(
+            (entry.name, entry.kind, entry.device),
+            (&b"name"[..], Kind::Directory, 7)
+        );
+        assert_eq!((entry.inode, entry.is_mount), (99, true));
+        assert_eq!(entry.born, Some(1_000_000_002));
+        assert_eq!(
+            (entry.modified, entry.changed),
+            (3_000_000_004, 5_000_000_006)
+        );
+    }
+
+    #[test]
+    fn knows_what_is_in_the_cloud() {
+        let cloud = record(COMMON, 0, calls::DIRECTORY, calls::DATALESS);
+        assert_eq!(entry(&cloud).unwrap().unwrap().kind, Kind::CloudDirectory);
+        let file = record(COMMON, 0, 1, calls::DATALESS);
+        assert_eq!(entry(&file).unwrap().unwrap().kind, Kind::File);
+    }
+
+    #[test]
+    fn refuses_a_record_that_makes_no_sense() {
+        let error = record(COMMON, 13, 1, 0);
+        assert_eq!(entry(&error).unwrap().unwrap_err(), Errno::ACCESS);
+        assert!(entry(&record(calls::ERROR, 0, 1, 0)).is_none());
+        let whole = record(COMMON, 0, 1, 0);
+        for length in 0..whole.len() - 5 {
+            assert!(entry(&whole[..length]).is_none(), "{length}");
+        }
+    }
+}

@@ -131,6 +131,60 @@ impl Tree {
         })
     }
 
+    /// The part of the tree at a path below the root, as a tree of its own.
+    pub(crate) fn below(&self, path: &[u8]) -> Option<Self> {
+        let mut root = ROOT;
+        for name in path.split(|&byte| byte == b'/') {
+            let mut directories = (ROOT..).zip(&self.directories).skip(1);
+            root = directories.find_map(|(index, directory)| {
+                (directory.parent == root && *directory.name == *name).then_some(index)
+            })?;
+        }
+        let mut part = Self::default();
+        let mut places: Vec<Option<Index>> = vec![None; self.directories.len()];
+        for (index, directory) in (ROOT..).zip(&self.directories) {
+            let is_root = index == root;
+            let parent = places[directory.parent as usize].filter(|_| index != ROOT);
+            let Some(parent) = parent.or(is_root.then_some(ROOT)) else {
+                continue;
+            };
+            places[index as usize] = Index::try_from(part.directories.len()).ok();
+            part.directories.push(Directory {
+                parent,
+                name: if is_root {
+                    Box::default()
+                } else {
+                    directory.name.clone()
+                },
+                ..directory.clone()
+            });
+        }
+        let place = |directory: Index| places[directory as usize];
+        part.files = self
+            .files
+            .iter()
+            .filter_map(|file| {
+                let directory = place(file.directory)?;
+                Some(File {
+                    directory,
+                    ..file.clone()
+                })
+            })
+            .collect();
+        part.links = self
+            .links
+            .iter()
+            .filter_map(|link| {
+                let directory = place(link.directory)?;
+                Some(Link {
+                    directory,
+                    ..link.clone()
+                })
+            })
+            .collect();
+        Some(part)
+    }
+
     /// What everything takes, in bytes.
     pub(crate) fn total(&self) -> u64 {
         let directories = self

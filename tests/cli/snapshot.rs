@@ -1,6 +1,8 @@
 use std::fs::{self, Permissions};
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Stdio;
 
 use serde_json::Value;
 
@@ -172,7 +174,7 @@ fn a_damaged_snapshot_is_told_and_not_used() {
     let run = tree.run(&["--since", "last", "--no-save", "."]);
     assert_eq!((run.code, run.stdout.as_str()), (Some(1), ""));
     assert!(
-        run.stderr.ends_with(".snapshot: damaged\n"),
+        run.stderr.contains(".snapshot: damaged\n"),
         "{}",
         run.stderr
     );
@@ -185,6 +187,76 @@ fn a_damaged_snapshot_is_told_and_not_used() {
         run.stderr
     );
     assert_eq!(fs::read(file).unwrap(), b"diskgrew snapshot 9\n");
+}
+
+#[test]
+fn a_damaged_snapshot_leaves_an_estimate_and_another_exit_code() {
+    let tree = Tree::new();
+    tree.save();
+    let file = &tree.snapshots()[0];
+    let content = fs::read(file).unwrap();
+    fs::write(file, &content[..content.len() - 6]).unwrap();
+    let at = tree.run(&["list", "--json"]);
+    let json: Value = serde_json::from_str(&at.stdout).unwrap();
+    let moment = json["snapshots"][0]["at"].as_str().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let run = tree.run(&["--since", moment, "--no-save", "."]);
+    assert_eq!(run.code, Some(3));
+    assert!(
+        run.stdout.contains("estimated from the times"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[test]
+fn a_snapshot_of_a_directory_above_the_path_is_used() {
+    let tree = Tree::new();
+    tree.write("home/anna/large", 5 * MB);
+    tree.write("home/small", 1000);
+    tree.write("srv/other", 6 * MB);
+    tree.write("srv/more", 2 * MB);
+    tree.save();
+    tree.moment();
+    tree.append("home/anna/large", 2 * MB);
+    fs::rename(tree.path("srv/other"), tree.path("home/other")).unwrap();
+    let home = tree.path("home");
+    let run = tree.run(&["--since", "last", "--no-save", home.to_str().unwrap()]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let root = home.display();
+    for line in [
+        format!("  elsewhere or under 1.0 MB -> 6.0 MB  {root}/other\n"),
+        format!("  5.0 MB -> 7.0 MB  {root}/anna/large\n"),
+        "\nShrank, 0 B\n".to_owned(),
+    ] {
+        assert!(run.stdout.contains(&line), "{line}{}", run.stdout);
+    }
+    fs::create_dir(tree.path("new")).unwrap();
+    let new = tree.path("new");
+    let run = tree.run(&["--since", "last", new.to_str().unwrap()]);
+    assert_eq!(run.code, Some(1), "{}", run.stdout);
+}
+
+#[test]
+fn a_signal_ends_a_run_that_waits_to_save() {
+    let tree = Tree::new();
+    tree.save();
+    let store = fs::File::open(tree.state()).unwrap();
+    store.lock().unwrap();
+    let mut command = tree.command(&["."]);
+    let mut run = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // The answer comes before the snapshot. The end of it is when saving starts.
+    let mut answer = BufReader::new(run.stdout.take().unwrap()).lines();
+    assert!(answer.any(|line| line.unwrap().starts_with("Changed files, ")));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let process = rustix::process::Pid::from_child(&run);
+    rustix::process::kill_process(process, rustix::process::Signal::TERM).unwrap();
+    assert_eq!(run.wait().unwrap().code(), Some(143));
+    assert_eq!(tree.snapshots().len(), 1);
 }
 
 #[test]

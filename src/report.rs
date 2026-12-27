@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
-use crate::compare::{Moved, Past};
+use crate::compare::{History, Moved};
 use crate::place::Place;
 use crate::rows::{Row, Rows};
 use crate::scan::{Problem, Reason};
@@ -42,7 +42,7 @@ pub(crate) struct Exact {
 pub(crate) struct ExactRows {
     pub(crate) rows: Rows,
     /// For each row that is shown.
-    pub(crate) past: Vec<Past>,
+    pub(crate) past: Vec<History>,
 }
 
 /// What a whole disk uses, and what is known about it.
@@ -239,7 +239,7 @@ impl Report<'_> {
                 let past = if row.is_rest {
                     String::new()
                 } else {
-                    history(*past)
+                    self.history(*past)
                 };
                 lines.push([size(row.sum.bytes), past, self.name(row)]);
             }
@@ -358,6 +358,22 @@ impl Report<'_> {
         }
     }
 
+    fn history(&self, history: History) -> String {
+        match history {
+            History::New(_) => "new".to_owned(),
+            History::Gone(_) => "gone".to_owned(),
+            History::Changed(change) => format!("{} -> {}", size(change.then), size(change.now)),
+            History::WasSmall(now) if self.place.disk.is_whole() => {
+                format!("under {} -> {}", size(LARGE), size(now))
+            }
+            // Only what is below the path is known.
+            History::WasSmall(now) => {
+                format!("elsewhere or under {} -> {}", size(LARGE), size(now))
+            }
+            History::IsSmall(then) => format!("{} -> under {}", size(then), size(LARGE)),
+        }
+    }
+
     fn name(&self, row: &Row) -> String {
         let mut name = escape(&self.place.full(&row.path));
         if row.is_rest {
@@ -412,16 +428,6 @@ fn signed(bytes: i64, plus: &str) -> String {
 }
 
 const ELSEWHERE: &str = "in other places";
-
-fn history(past: Past) -> String {
-    match past {
-        Past::New(_) => "new".to_owned(),
-        Past::Gone(_) => "gone".to_owned(),
-        Past::Changed(change) => format!("{} -> {}", size(change.then), size(change.now)),
-        Past::WasSmall(now) => format!("under {} -> {}", size(LARGE), size(now)),
-        Past::IsSmall(then) => format!("{} -> under {}", size(then), size(LARGE)),
-    }
-}
 
 /// Writes lines with every column to the right, and the last one to the left.
 pub(crate) fn table<const COLUMNS: usize>(

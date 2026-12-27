@@ -109,7 +109,7 @@ pub(crate) fn estimated_disk(place: &Place) -> Report<'_> {
 
 pub(crate) fn compared_disk(place: &Place) -> Report<'_> {
     const PROBLEMS: &[Problem] = &[];
-    let change = |then, now| Past::Changed(Change { then, now });
+    let change = |then, now| History::Changed(Change { then, now });
     let grew = vec![
         row("var/lib/docker", 38 * GB, 0),
         row("home/anna/models", 12 * GB, 0),
@@ -138,14 +138,14 @@ pub(crate) fn compared_disk(place: &Place) -> Report<'_> {
             ),
             past: vec![
                 change(12 * GB, 50 * GB),
-                Past::New(12 * GB),
-                Past::WasSmall(2 * GB),
+                History::New(12 * GB),
+                History::WasSmall(2 * GB),
                 change(GB, 80 * GB),
             ],
         },
         shrank: ExactRows {
             rows: rows(shrank, Sum::default()),
-            past: vec![Past::Gone(12 * GB), Past::IsSmall(3 * GB)],
+            past: vec![History::Gone(12 * GB), History::IsSmall(3 * GB)],
         },
         moved: vec![
             moved("srv/a", "srv/archive/a", 30 * GB),

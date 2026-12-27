@@ -197,6 +197,16 @@ mod tests {
     }
 
     #[test]
+    fn follows_no_symbolic_link() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tree.path().join("a")).unwrap();
+        std::os::unix::fs::symlink("a", tree.path().join("link")).unwrap();
+        let root = open(tree.path()).unwrap();
+        assert!(open_below(&root, b"a").is_ok());
+        assert!(open_below(&root, b"link").is_err());
+    }
+
+    #[test]
     fn a_moment_is_in_nanoseconds() {
         assert_eq!(moment(1, 5), 1_000_000_005);
         assert_eq!(moment(-1, 5), -999_999_995);

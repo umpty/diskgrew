@@ -7,6 +7,7 @@ mod compare;
 mod estimate;
 mod json;
 mod look;
+mod past;
 mod place;
 mod progress;
 mod report;
