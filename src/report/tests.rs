@@ -168,6 +168,8 @@ pub(crate) fn compared_disk(place: &Place) -> Report<'_> {
         ],
         named: 2,
         unknown: vec![b"root".to_vec()],
+        mounted: vec![b"mnt/stick".to_vec()],
+        hides: false,
     };
     Report {
         account: Some(Account {
@@ -253,7 +255,8 @@ fn names_a_few_directories_and_counts_the_rest() {
     assert_eq!(
         report.gaps_in_one_line(),
         "Could not read 4 directories: /a, /b, /c and 1 more. \
-         Could not compare 1 directory that only one of the two runs could read: /root"
+         Could not compare 1 directory that only one of the two runs could read: /root. \
+         Could not compare 1 directory with a mount in only one of the two runs: /mnt/stick"
     );
     let reasons: Vec<String> = problems.iter().map(reason).collect();
     assert_eq!(

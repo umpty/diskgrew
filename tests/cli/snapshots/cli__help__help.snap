@@ -76,6 +76,7 @@ With a snapshot:
                       in from and to
   unknown             directories that could be read only then or only now, in
                       no sum
+  mounted             directories with a mount in one of the two runs, in no sum
 As an estimate:
   new                 files that were made since then: bytes and files in total,
                       rows and elsewhere

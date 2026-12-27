@@ -40,6 +40,10 @@ pub(crate) struct Exact {
     pub(crate) named: usize,
     /// Directories that could be read only then or only now.
     pub(crate) unknown: Vec<Vec<u8>>,
+    /// Directories that something was mounted on in one of the two runs.
+    pub(crate) mounted: Vec<Vec<u8>>,
+    /// Whether one of those had something in it in the other.
+    pub(crate) hides: bool,
 }
 
 pub(crate) struct ExactRows {
@@ -109,7 +113,14 @@ pub(crate) struct Report<'a> {
 impl Report<'_> {
     /// Whether everything that was asked for was seen.
     pub(crate) fn is_complete(&self) -> bool {
-        self.problems.is_empty() && self.unknown().is_empty()
+        self.problems.is_empty()
+            && self.unknown().is_empty()
+            && !matches!(&self.answer, Answer::Exact(exact) if exact.hides)
+    }
+
+    /// Whether the path holds all files of its disk.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.place.disk.is_whole() && self.same_disk.is_empty()
     }
 
     fn unknown(&self) -> &[Vec<u8>] {
@@ -149,6 +160,9 @@ impl Report<'_> {
             writeln!(out, "\n{line}")?;
         }
         if let Some(line) = self.uncompared() {
+            writeln!(out, "\n{line}")?;
+        }
+        if let Some(line) = self.mounted() {
             writeln!(out, "\n{line}")?;
         }
         if !self.same_disk.is_empty() {
@@ -359,7 +373,7 @@ impl Report<'_> {
             let files = named(&files, <[u8]>::to_vec);
             writeln!(
                 out,
-                "\nDeleted, and held by a loop device, of unknown size: {files}"
+                "\nDeleted, and held by a loop device, on this disk or another, of unknown size: {files}"
             )?;
         }
         let change = |now: i64, then: Option<i64>| {
@@ -380,7 +394,7 @@ impl Report<'_> {
         };
         let what = if rest < 0 {
             "because files are compressed or share what they take"
-        } else if self.same_disk.is_empty() {
+        } else if self.is_whole() {
             "in no file: snapshots, the file system itself, or not readable"
         } else {
             "in no file that was seen: other places on this disk, snapshots, or not readable"
@@ -450,7 +464,7 @@ impl Report<'_> {
 
     /// What was not seen, for when nothing else is written.
     pub(crate) fn gaps_in_one_line(&self) -> String {
-        let lines = [self.unreadable(), self.uncompared()];
+        let lines = [self.unreadable(), self.uncompared(), self.mounted()];
         lines.into_iter().flatten().collect::<Vec<_>>().join(". ")
     }
 
@@ -467,6 +481,16 @@ impl Report<'_> {
         let paths: Vec<&[u8]> = self.unknown().iter().map(|path| &path[..]).collect();
         self.about(&paths, |number| {
             format!("Could not compare {number} that only one of the two runs could read")
+        })
+    }
+
+    fn mounted(&self) -> Option<String> {
+        let Answer::Exact(Exact { mounted, .. }) = &self.answer else {
+            return None;
+        };
+        let paths: Vec<&[u8]> = mounted.iter().map(|path| &path[..]).collect();
+        self.about(&paths, |number| {
+            format!("Could not compare {number} with a mount in only one of the two runs")
         })
     }
 

@@ -328,6 +328,35 @@ fn a_directory_that_is_not_known_on_both_sides_counts_for_nothing() {
 }
 
 #[test]
+fn a_mount_in_one_of_two_states_is_named_as_one() {
+    for (content, hides) in [(&[][..], false), (&[("mnt/disk/large", 5 * MB)], true)] {
+        let mut world = World::new(&[("mnt/a", 1)]);
+        let inode = world.inode();
+        world.names.insert("mnt/disk".to_owned(), inode);
+        for &(name, bytes) in content {
+            world.write(name, bytes);
+        }
+        let open = world.tree();
+        world.names.retain(|name, _| !name.starts_with("mnt/disk/"));
+        let mut mounted = world.tree();
+        for directory in &mut mounted.directories {
+            if *directory.name == *b"disk" {
+                directory.state = State::Mount;
+                directory.own = 0;
+            }
+        }
+        for (then, now) in [(&open, &mounted), (&mounted, &open)] {
+            let comparison = compare(then, now);
+            assert_eq!(comparison.mounted, [b"mnt/disk"]);
+            assert_eq!((comparison.unknown.len(), comparison.hides), (0, hides));
+            let rows =
+                comparison.rows(Direction::Grew, |nodes, items| choose(nodes, items, LIMITS));
+            assert_eq!(rows.total.bytes, 0);
+        }
+    }
+}
+
+#[test]
 fn what_moved_out_of_a_closed_directory_counts_for_nothing() {
     let then = World::new(&[("secret/deep/large", 5 * MB), ("a/b", 1)]);
     let mut now = then.clone();

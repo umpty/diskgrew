@@ -223,6 +223,34 @@ fn a_snapshot_with_an_unreadable_start_is_told_by_every_run_it_concerns() {
 }
 
 #[test]
+fn every_damaged_byte_is_told_or_harmless() {
+    let tree = Tree::new();
+    tree.write("a", 2 * MB);
+    tree.save();
+    let file = &tree.snapshots()[0];
+    let content = fs::read(file).unwrap();
+    let list: Value = serde_json::from_str(&tree.run(&["list", "--json"]).stdout).unwrap();
+    let moment = list["snapshots"][0]["at"].as_str().unwrap();
+    for place in 0..content.len() {
+        let mut content = content.clone();
+        content[place] ^= 1;
+        fs::write(file, content).unwrap();
+        let run = tree.run(&["--json", "--no-save", "--since", moment, "."]);
+        let is_told = run.code == Some(3) && run.stderr.contains("cannot use the snapshot");
+        let json: Value = serde_json::from_str(&run.stdout).unwrap();
+        let is_harmless =
+            run.code == Some(0) && json["basis"] == "snapshot" && json["grew"]["bytes"] == 0;
+        assert!(
+            is_told || is_harmless,
+            "byte {place}: {:?} {}{}",
+            run.code,
+            run.stderr,
+            run.stdout
+        );
+    }
+}
+
+#[test]
 fn a_damaged_snapshot_leaves_an_estimate_and_another_exit_code() {
     let tree = Tree::new();
     tree.save();

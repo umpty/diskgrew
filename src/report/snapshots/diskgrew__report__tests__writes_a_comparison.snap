@@ -30,3 +30,5 @@ Used, 489.0 GB, +37.0 GB
    -6.0 GB   -7.0 GB  because files are compressed or share what they take
 
 Could not compare 1 directory that only one of the two runs could read: /root
+
+Could not compare 1 directory with a mount in only one of the two runs: /mnt/stick

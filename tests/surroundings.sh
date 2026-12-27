@@ -12,6 +12,7 @@ a=$work/a
 b=$work/b
 export XDG_STATE_HOME=$work/state
 holder=
+named=
 wrong=0
 
 clean() {
@@ -21,6 +22,8 @@ clean() {
     while mountpoint -q "$place" 2> /dev/null; do umount "$place" 2> /dev/null || umount -l "$place"; done
   done
   losetup --associated "$work/loop" --output NAME --noheadings 2> /dev/null | xargs -r losetup --detach
+  [ -z "$named" ] || rm -r /dev/disk
+  named=
   rm -rf "$work"
   mkdir -p "$a" "$b"
 }
@@ -126,10 +129,21 @@ a_disk_below_a_snapshot() {
   is "the basis" "$(jq -r .basis <<< "$answer")" file_times && least "the growth" "$(jq .new.bytes <<< "$answer")" 30000000
 }
 
-# The names of disks appear a moment after them, when something makes them.
+# named <directory>
+# The names of disks appear a moment after them, when something makes them. In a
+# container nothing does, so the one of a disk is made here when it is asked for.
 named() {
-  command -v udevadm > /dev/null && [ -d /run/udev ] && udevadm settle --timeout 20
-  return 0
+  if command -v udevadm > /dev/null && [ -d /run/udev ]; then
+    udevadm settle --timeout 20
+  elif [ $# = 1 ]; then
+    [ -n "$named" ] || [ ! -e /dev/disk ] || { echo "  /dev/disk is there, and nothing keeps it"; return 1; }
+    named=yes
+    local device
+    device=$(findmnt --noheadings --output SOURCE "$1")
+    rm -rf /dev/disk/by-uuid
+    mkdir -p /dev/disk/by-uuid
+    ln -s "$device" "/dev/disk/by-uuid/$(blkid -c /dev/null -s UUID -o value "$device")"
+  fi
 }
 
 # another_disk <command that makes a disk>
@@ -234,11 +248,83 @@ a_birth_in_the_future() {
     is "that of changed files" "$(jq .changed.files <<< "$answer")" 1
 }
 
+deleted_by_a_service_with_its_own_mounts() {
+  disk one mkfs.ext4 -q -F "$work/one"
+  mount -o loop "$work/one" "$a"
+  random "$a/log" 30000000
+  # Opened outside, as the log of a service is, and then the mounts are parted.
+  unshare --mount --propagation private sleep 600 3< "$a/log" &
+  holder=$!
+  until [ "$(cat "/proc/$holder/comm")" = sleep ]; do sleep 0.1; done
+  rm "$a/log"
+  local answer
+  answer=$(ask "$a")
+  least "the deleted file" "$(jq .account.deleted <<< "$answer")" 30000000 &&
+    is "its process" "$(jq '.account.open[0].process' <<< "$answer")" "$holder"
+}
+
+deleted_on_a_mount_that_nobody_lists() {
+  disk one mkfs.ext4 -q -F "$work/one"
+  mount -o loop "$work/one" "$a"
+  random "$a/log" 30000000
+  mount --bind "$a" "$b"
+  sleep 600 3< "$b/log" &
+  holder=$!
+  until [ "$(cat "/proc/$holder/comm")" = sleep ]; do sleep 0.1; done
+  umount -l "$b"
+  rm "$a/log"
+  is "whether every process was asked" "$(ask "$a" | jq .account.all_processes)" false
+}
+
+a_volume_of_btrfs_that_is_not_mounted() {
+  disk one mkfs.btrfs "$work/one"
+  mount -o loop "$work/one" "$b"
+  btrfs subvolume create "$b/root" > /dev/null
+  btrfs subvolume create "$b/home" > /dev/null
+  random "$b/home/file" 50000000
+  umount "$b"
+  mount -o loop,subvol=root "$work/one" "$a"
+  "$program" --no-save "$a" | grep -q "in no file that was seen: other places on this disk" ||
+    { echo "  the other volume is not mentioned"; return 1; }
+}
+
+another_btrfs_disk_of_the_same_moment() {
+  disk one mkfs.btrfs "$work/one"
+  cp "$work/one" "$work/two"
+  btrfstune -f -u "$work/two" > /dev/null 2>&1 || { echo "  btrfstune failed"; return 1; }
+  mount -o loop "$work/one" "$a"
+  named "$a"
+  random "$a/A" 20000000
+  "$program" --quiet "$a" || return 1
+  umount "$a"
+  mount -o loop "$work/two" "$a"
+  named "$a"
+  ask --since last "$a" > "$work/answer" && { echo "  two disks are compared"; return 1; }
+  umount "$a"
+  mount -o loop "$work/one" "$a"
+  named "$a"
+  is "the basis" "$(ask --since last "$a" | jq -r .basis)" snapshot
+}
+
+a_disk_that_was_not_mounted_then() {
+  disk one mkfs.ext4 -q -F "$work/one"
+  disk two mkfs.ext4 -q -F "$work/two"
+  mount -o loop "$work/one" "$a"
+  mkdir "$a/below"
+  "$program" --quiet "$a" || return 1
+  mount -o loop "$work/two" "$a/below"
+  local answer
+  answer=$(ask --since last "$a")
+  is "the exit code" "$?" 0 && is "the mounts" "$(jq -c '[.mounted[].path]' <<< "$answer")" "[\"$a/below\"]"
+}
+
 clean
 for try in an_old_date_after_a_change another_volume_of_btrfs a_mount_that_does_not_answer \
   a_disk_below_a_snapshot another_disk_of_fat another_disk_without_births a_disk_that_compresses \
   a_mount_that_is_hidden deleted_and_only_mapped deleted_and_held_by_a_loop_device \
-  a_birth_in_the_future; do
+  a_birth_in_the_future deleted_by_a_service_with_its_own_mounts \
+  deleted_on_a_mount_that_nobody_lists a_volume_of_btrfs_that_is_not_mounted \
+  another_btrfs_disk_of_the_same_moment a_disk_that_was_not_mounted_then; do
   if "$try"; then
     echo "$try: fine"
   else

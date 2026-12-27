@@ -67,6 +67,8 @@ struct Mount {
     root: Vec<u8>,
     point: Vec<u8>,
     kind: Vec<u8>,
+    /// The device of a disk, by its name.
+    source: Vec<u8>,
     options: Vec<u8>,
 }
 
@@ -245,10 +247,18 @@ fn id_of(mount: &Mount, directory: BorrowedFd<'_>) -> Option<Vec<u8>> {
         let id = fstatvfs(directory).ok()?.f_fsid;
         return (id != 0).then(|| format!("{id:016x}").into_bytes());
     }
+    let device = if mount.kind == b"btrfs" {
+        // It can span several disks, and its own number belongs to none.
+        rustix::fs::stat(OsStr::from_bytes(&mount.source))
+            .ok()?
+            .st_rdev
+    } else {
+        mount.device
+    };
     let links = std::fs::read_dir("/dev/disk/by-uuid").ok()?;
     links.flatten().find_map(|link| {
         let disk = rustix::fs::stat(link.path()).ok()?;
-        (disk.st_rdev == mount.device).then(|| link.file_name().as_bytes().to_vec())
+        (disk.st_rdev == device).then(|| link.file_name().as_bytes().to_vec())
     })
 }
 
@@ -281,7 +291,8 @@ fn mounts(table: &[u8]) -> Vec<Mount> {
         let point = unescape(fields.next()?);
         let mut last = fields.skip_while(|field| field != b"-").skip(1);
         let kind = last.next()?.to_vec();
-        let options = last.nth(1).unwrap_or_default().to_vec();
+        let source = unescape(last.next().unwrap_or_default());
+        let options = last.next().unwrap_or_default().to_vec();
         Some(Mount {
             id,
             parent,
@@ -289,6 +300,7 @@ fn mounts(table: &[u8]) -> Vec<Mount> {
             root,
             point,
             kind,
+            source,
             options,
         })
     };
@@ -420,6 +432,7 @@ impl Disk {
         let mut search = Search {
             number: mount.device,
             device,
+            mounts: mounts(&std::fs::read(MOUNTS).unwrap_or_default()),
             layers: HashMap::new(),
         };
         let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -443,6 +456,8 @@ struct Search {
     /// The number of the file system, and that of the files on it.
     number: u64,
     device: u64,
+    /// The mounts that this program sees.
+    mounts: Vec<Mount>,
     /// Which file systems of containers write to it.
     layers: HashMap<u64, bool>,
 }
@@ -459,6 +474,7 @@ impl Search {
             Err(error) => return may_ask(&error),
         };
         let mut found = Vec::new();
+        let mut is_complete = true;
         let mut table = None;
         for descriptor in descriptors.flatten() {
             let path = descriptor.path();
@@ -473,20 +489,24 @@ impl Search {
             });
             let id = about(home, &descriptor.file_name(), "mnt_id:");
             let id = id.and_then(|id| id.parse::<u64>().ok());
-            let Some(mount) = table.iter().find(|mount| Some(mount.id) == id) else {
+            // A service with mounts of its own can hold a file that was opened
+            // before it got them, so its list does not have to know the mount.
+            let is_it = |mount: &&Mount| Some(mount.id) == id;
+            let own = self.mounts.iter().find(is_it);
+            let Some(mount) = table.iter().find(is_it).or(own).cloned() else {
+                is_complete &= is_memory(target.as_os_str().as_bytes());
                 continue;
             };
             let is_here = mount.device == self.number
                 || mount.kind == b"overlay"
-                    && self.lies_here(mount)
+                    && self.lies_here(&mount)
                     && is_written(home, &descriptor.file_name());
             if is_here {
                 found.extend(rustix::fs::stat(&path));
             }
         }
-        let mut is_complete = true;
         let maps = std::fs::read(home.join("maps")).unwrap_or_else(|error| {
-            is_complete = may_ask(&error);
+            is_complete &= may_ask(&error);
             Vec::new()
         });
         for range in mapped(&maps, self.number) {
@@ -527,6 +547,20 @@ impl Search {
             })
         })
     }
+}
+
+/// Whether a file without a known mount is one that the kernel keeps in memory,
+/// by the names that it gives them.
+fn is_memory(target: &[u8]) -> bool {
+    const NAMES: [&[u8]; 6] = [
+        b"/memfd:",
+        b"/SYSV",
+        b"/dev/zero",
+        b"/[",
+        b"/drm mm object",
+        b"/i915",
+    ];
+    NAMES.iter().any(|name| target.starts_with(name))
 }
 
 /// The places in memory where a process has a deleted file of a file system.
@@ -633,6 +667,12 @@ broken line
 7f60-7f70 rw-p 00000000 00:00 0
 ";
         assert_eq!(mapped(maps, rustix::fs::makedev(8, 17)), ["7f00-7f10"]);
+    }
+
+    #[test]
+    fn a_file_on_an_unknown_mount_is_only_passed_over_when_it_is_memory() {
+        assert!(is_memory(b"/memfd:wayland (deleted)"));
+        assert!(!is_memory(b"/var/log/app.log (deleted)"));
     }
 
     #[test]

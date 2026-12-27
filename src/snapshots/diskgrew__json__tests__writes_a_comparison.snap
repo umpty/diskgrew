@@ -72,6 +72,11 @@ expression: "with(compared_disk, written)"
       }
     ]
   },
+  "mounted": [
+    {
+      "path": "/mnt/stick"
+    }
+  ],
   "moved": [
     {
       "bytes": 30000000000,
