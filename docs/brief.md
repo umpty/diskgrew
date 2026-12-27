@@ -64,7 +64,7 @@ Snapshots are stored per user in the state directory of the platform. Each file 
 | 1,000,000 files, warm cache, on a worker of GitHub with 4 processors | under 5 s | `cargo bench` |
 | Resident memory on 1,000,000 files | under 200 MB | `cargo bench` |
 
-`cargo bench` makes 200,000 files. The workflow `disks` asks for 1,000,000 with `BUDGET_FILES`. On 2026-12-27 it measured 1.2 ms, 0.8 s and 23 MB.
+`cargo bench` makes 200,000 files. The workflow `disks` asks for 1,000,000 with `BUDGET_FILES`. On 2026-12-27 it measured 1.2 ms, 0.8 s and 23 MB on Linux, and on macOS 10 ms, 1.1 s and 7 MB for 200,000 files.
 
 ## Entry points
 
@@ -84,6 +84,7 @@ Snapshots are stored per user in the state directory of the platform. Each file 
 - **What is new.** On Linux the time of birth is set by the kernel, except on file systems that let programs or a server set it (NTFS, NFS, SMB, FUSE): there a file that changed in any way counts as "at most". On macOS a program that sets an old date moves the time of birth back with it, as `tar` and `cp -p` do. APFS numbers its inodes in the order of birth and uses no number twice, and the time of the last status change cannot be set. So every inode up to the highest one that did not change since then is old, and a file above the lowest one with a recent birth is new. What falls between the two counts as changed, "at most".
 - **A file that only has a new name, owner or permissions** is in none of the sums. Its total is shown, because a program can also set the old time back after it wrote.
 - **Deleted files in a container** are on the disk below the layers of the container. A file counts when its process writes to it, because only then is it surely not one of the image, which stays whatever the container deletes.
+- **Deleted files on exFAT and FAT under macOS** are not found, because the system goes on saying that they have a name. What they take is then in the line for what is in no file.
 - **Every mount below the path is left out**, also a second mount of the same disk, so nothing counts twice.
 - **`/` on macOS** is the volume with the files of the users. The volume of the system is sealed and cannot grow.
 - **Rows.** The largest place is divided as long as one part explains nearly all of it, or a few parts most of it. Everything that has no row is in the sum of the other places, so the rows always add up to the total.

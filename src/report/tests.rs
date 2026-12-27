@@ -116,7 +116,11 @@ pub(crate) fn compared_disk(place: &Place) -> Report<'_> {
         row("var/log/debug", 2 * GB, 0),
         row("var", GB, 0),
     ];
-    let shrank = vec![row("home/anna/old", 12 * GB, 0), row("srv/log", 3 * GB, 0)];
+    let shrank = vec![
+        row("home/anna/old", 12 * GB, 0),
+        row("srv/log", 3 * GB, 0),
+        row("srv/www", GB, 0),
+    ];
     let moved = |from: &str, to: &str, bytes| Moved {
         from: from.as_bytes().to_vec(),
         to: to.as_bytes().to_vec(),
@@ -145,7 +149,11 @@ pub(crate) fn compared_disk(place: &Place) -> Report<'_> {
         },
         shrank: ExactRows {
             rows: rows(shrank, Sum::default()),
-            past: vec![History::Gone(12 * GB), History::IsSmall(3 * GB)],
+            past: vec![
+                History::Gone(12 * GB),
+                History::IsSmall(3 * GB),
+                change(4 * GB, 9 * GB),
+            ],
         },
         moved: vec![
             moved("srv/a", "srv/archive/a", 30 * GB),

@@ -112,7 +112,7 @@ expression: "with(compared_disk, written)"
   "path": "/",
   "shared": 0,
   "shrank": {
-    "bytes": 15000000000,
+    "bytes": 16000000000,
     "elsewhere": {
       "bytes": 0
     },
@@ -134,6 +134,15 @@ expression: "with(compared_disk, written)"
         "path": "/srv/log",
         "rest": false,
         "then": 3000000000
+      },
+      {
+        "bytes": 1000000000,
+        "gone": false,
+        "new": false,
+        "now": 9000000000,
+        "path": "/srv/www",
+        "rest": false,
+        "then": 4000000000
       }
     ]
   },

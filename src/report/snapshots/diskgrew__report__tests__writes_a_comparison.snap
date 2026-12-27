@@ -12,9 +12,10 @@ Grew, 53.0 GB
    +1.0 GB                                       /var  (the rest of it)
    +5.0 kB                                       in other places
 
-Shrank, 15.0 GB
+Shrank, 16.0 GB
   -12.0 GB                    gone  /home/anna/old
    -3.0 GB  3.0 GB -> under 1.0 MB  /srv/log
+   -1.0 GB                          /srv/www
 
 Moved, and not counted
   30.0 GB  /srv/a -> /srv/archive/a

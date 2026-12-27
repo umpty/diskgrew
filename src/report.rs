@@ -236,7 +236,14 @@ impl Report<'_> {
             writeln!(out, "\n{title}, {}", size(rows.total.bytes))?;
             let mut lines = Vec::new();
             for (row, past) in rows.shown.iter().zip(past) {
-                let past = if row.is_rest {
+                // A directory can shrink here and grow more there. What it took and
+                // takes would then contradict the row.
+                let is_opposite = match past {
+                    History::Changed(change) if sign == "+" => change.now < change.then,
+                    History::Changed(change) => change.now > change.then,
+                    _ => false,
+                };
+                let past = if row.is_rest || is_opposite {
                     String::new()
                 } else {
                     self.history(*past)
