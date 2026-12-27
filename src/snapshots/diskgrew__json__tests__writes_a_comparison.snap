@@ -1,0 +1,147 @@
+---
+source: src/json.rs
+expression: "with(compared_disk, written)"
+---
+{
+  "account": {
+    "all_processes": true,
+    "deleted": 0,
+    "deleted_then": 1000000000,
+    "files": 495000000000,
+    "files_then": 450000000000,
+    "open": [],
+    "rest": -6000000000,
+    "rest_then": 1000000000
+  },
+  "at": "2026-12-27T12:00:00Z",
+  "basis": "snapshot",
+  "disk": {
+    "free": 11000000000,
+    "size": 500000000000,
+    "used": 489000000000,
+    "whole": false
+  },
+  "disk_then": {
+    "free": 48000000000,
+    "size": 500000000000,
+    "used": 452000000000
+  },
+  "grew": {
+    "bytes": 53000005000,
+    "elsewhere": {
+      "bytes": 5000
+    },
+    "rows": [
+      {
+        "bytes": 38000000000,
+        "gone": false,
+        "new": false,
+        "now": 50000000000,
+        "path": "/var/lib/docker",
+        "rest": false,
+        "then": 12000000000
+      },
+      {
+        "bytes": 12000000000,
+        "gone": false,
+        "new": true,
+        "now": 12000000000,
+        "path": "/home/anna/models",
+        "rest": false,
+        "then": 0
+      },
+      {
+        "bytes": 2000000000,
+        "gone": false,
+        "new": false,
+        "now": 2000000000,
+        "path": "/var/log/debug",
+        "rest": false,
+        "then": null
+      },
+      {
+        "bytes": 1000000000,
+        "gone": false,
+        "new": false,
+        "now": 80000000000,
+        "path": "/var",
+        "rest": true,
+        "then": 1000000000
+      }
+    ]
+  },
+  "moved": [
+    {
+      "bytes": 30000000000,
+      "from": {
+        "path": "/srv/a"
+      },
+      "to": {
+        "path": "/srv/archive/a"
+      }
+    },
+    {
+      "bytes": 2000000000,
+      "from": {
+        "path": "/srv/b"
+      },
+      "to": {
+        "path": "/srv/archive/b"
+      }
+    },
+    {
+      "bytes": 1000000000,
+      "from": {
+        "path": "/srv/c"
+      },
+      "to": {
+        "path": "/srv/archive/c"
+      }
+    },
+    {
+      "bytes": 10,
+      "from": {
+        "path": "/srv/d"
+      },
+      "to": {
+        "path": "/srv/archive/d"
+      }
+    }
+  ],
+  "other_disks": [],
+  "path": "/",
+  "shared": 0,
+  "shrank": {
+    "bytes": 15000000000,
+    "elsewhere": {
+      "bytes": 0
+    },
+    "rows": [
+      {
+        "bytes": 12000000000,
+        "gone": true,
+        "new": false,
+        "now": 0,
+        "path": "/home/anna/old",
+        "rest": false,
+        "then": 12000000000
+      },
+      {
+        "bytes": 3000000000,
+        "gone": false,
+        "new": false,
+        "now": null,
+        "path": "/srv/log",
+        "rest": false,
+        "then": 3000000000
+      }
+    ]
+  },
+  "since": "2026-12-20T12:00:00Z",
+  "unknown": [
+    {
+      "path": "/root"
+    }
+  ],
+  "unreadable": []
+}

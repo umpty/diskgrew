@@ -14,28 +14,75 @@ mod platform;
 #[path = "system/macos.rs"]
 mod platform;
 
-pub(crate) use platform::{Disk, Lister};
+pub(crate) use platform::{Disk, Lister, deleted, shared_bytes};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Directory,
+    /// Its content is in the cloud, and reading it would download it.
+    CloudDirectory,
+    /// Anything that is not a directory.
+    File,
+}
 
 /// One name in a directory.
 #[derive(Debug, Clone)]
 pub(crate) struct Entry<'a> {
     pub(crate) name: &'a [u8],
-    pub(crate) is_directory: bool,
+    pub(crate) kind: Kind,
     /// Whether something else is mounted on it.
     pub(crate) is_mount: bool,
-    /// Whether its content is in the cloud, and reading it would download it.
-    pub(crate) is_elsewhere: bool,
     pub(crate) device: u64,
     pub(crate) inode: u64,
     /// How many names the file has.
     pub(crate) names: u32,
     /// What it takes on the disk.
     pub(crate) bytes: u64,
+    /// Whether other files can share a part of that.
+    pub(crate) can_share: bool,
     pub(crate) born: Option<Moment>,
     /// The last change of the content, as far as programs leave it alone.
     pub(crate) modified: Moment,
     /// The last change of anything. No program can set it.
     pub(crate) changed: Moment,
+}
+
+/// A file without a name that a program still has open. The disk gets its space
+/// back when the program closes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Deleted {
+    /// The process with the lowest number that has it open.
+    pub(crate) process: u32,
+    pub(crate) program: Vec<u8>,
+    pub(crate) bytes: u64,
+}
+
+/// The deleted files of one disk that are open.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AllDeleted {
+    /// The largest first.
+    pub(crate) files: Vec<Deleted>,
+    /// Whether every process could be asked.
+    pub(crate) is_complete: bool,
+}
+
+impl AllDeleted {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.files
+            .iter()
+            .map(|file| file.bytes)
+            .fold(0, u64::saturating_add)
+    }
+
+    /// Takes what each process has open, with the number that tells its files
+    /// apart.
+    fn new(mut open: Vec<(u64, Deleted)>, is_complete: bool) -> Self {
+        open.sort_by_key(|(file, deleted)| (*file, deleted.process));
+        open.dedup_by_key(|(file, _)| *file);
+        let mut files: Vec<Deleted> = open.into_iter().map(|(_, deleted)| deleted).collect();
+        files.sort_by_key(|file| (std::cmp::Reverse(file.bytes), file.process));
+        Self { files, is_complete }
+    }
 }
 
 /// What the time of birth of a file is worth.
@@ -108,4 +155,74 @@ fn moment(seconds: i64, nanoseconds: i64) -> Moment {
     seconds
         .saturating_mul(1_000_000_000)
         .saturating_add(nanoseconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    #[test]
+    fn finds_a_deleted_file_that_is_open() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![1; 300_000]).unwrap();
+        file.sync_all().unwrap();
+        let _again = file.try_clone().unwrap();
+        let about = file.metadata().unwrap();
+        let ours = |deleted: &AllDeleted| {
+            let ours = deleted
+                .files
+                .iter()
+                .filter(|file| file.process == std::process::id());
+            ours.filter(|file| file.bytes == about.blocks() * 512)
+                .count()
+        };
+        assert_eq!(ours(&deleted(about.dev())), 1);
+        assert_eq!(ours(&deleted(about.dev() + 1)), 0);
+    }
+
+    #[test]
+    fn a_file_that_is_only_called_deleted_is_not() {
+        let tree = tempfile::tempdir().unwrap();
+        let path = tree.path().join("a (deleted)");
+        std::fs::write(&path, vec![1; 700_000]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let about = file.metadata().unwrap();
+        let bytes = about.blocks() * 512;
+        let found = deleted(about.dev()).files;
+        let is_ours = |file: &Deleted| file.process == std::process::id() && file.bytes == bytes;
+        assert!(!found.iter().any(is_ours));
+    }
+
+    #[test]
+    fn a_file_that_several_processes_have_open_counts_once() {
+        let file = |process, bytes| Deleted {
+            process,
+            program: Vec::new(),
+            bytes,
+        };
+        let open = vec![(1, file(9, 10)), (2, file(9, 30)), (1, file(4, 10))];
+        let all = AllDeleted::new(open, true);
+        assert_eq!(all.files, [file(9, 30), file(4, 10)]);
+        assert_eq!(all.bytes(), 40);
+    }
+
+    #[test]
+    fn follows_no_symbolic_link() {
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tree.path().join("a")).unwrap();
+        std::os::unix::fs::symlink("a", tree.path().join("link")).unwrap();
+        let root = open(tree.path()).unwrap();
+        assert!(open_below(&root, b"a").is_ok());
+        assert!(open_below(&root, b"link").is_err());
+    }
+
+    #[test]
+    fn a_moment_is_in_nanoseconds() {
+        assert_eq!(moment(1, 5), 1_000_000_005);
+        assert_eq!(moment(-1, 5), -999_999_995);
+        assert_eq!(moment(i64::MAX, 5), Moment::MAX);
+    }
 }

@@ -3,10 +3,10 @@ use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rustix::fs::{fstat, fstatfs};
+use rustix::fs::{FileType, fstat, fstatfs};
 use rustix::io::{Errno, Result};
 
-use super::{Births, Entry, Space, moment};
+use super::{AllDeleted, Births, Deleted, Entry, Kind, Space, moment};
 use crate::tree::Moment;
 
 #[path = "calls.rs"]
@@ -162,7 +162,7 @@ fn entry(record: &[u8]) -> Option<Result<Entry<'_>>> {
     let _volume = fields.number()?;
     let of_directory = fields.number()?;
     let of_file = fields.number()?;
-    let _fork = fields.number()?;
+    let extended = fields.number()?;
     if common & calls::ERROR != 0 {
         let error = i32::try_from(fields.number()?).ok()?;
         if error != 0 {
@@ -182,13 +182,17 @@ fn entry(record: &[u8]) -> Option<Result<Entry<'_>>> {
     let inode = fields.long()?;
     let mut entry = Entry {
         name,
-        is_directory,
+        kind: match (is_directory, flags & calls::DATALESS != 0) {
+            (true, false) => Kind::Directory,
+            (true, true) => Kind::CloudDirectory,
+            (false, _) => Kind::File,
+        },
         is_mount: false,
-        is_elsewhere: flags & calls::DATALESS != 0,
         device: device.into(),
         inode,
         names: 1,
         bytes: 0,
+        can_share: false,
         born: Some(born),
         modified,
         changed,
@@ -207,6 +211,103 @@ fn entry(record: &[u8]) -> Option<Result<Entry<'_>>> {
         if of_file & calls::FILE_SIZE != 0 {
             entry.bytes = fields.long()?;
         }
+        if extended & calls::EXTENDED_FLAGS != 0 {
+            entry.can_share = fields.long()? & calls::MAY_SHARE_BLOCKS != 0;
+        }
     }
     Some(Ok(entry))
+}
+
+/// How much of a file other files share, so that its removal does not free it.
+pub(crate) fn shared_bytes(directory: BorrowedFd<'_>, entry: &Entry<'_>) -> u64 {
+    let private = CString::new(entry.name).ok();
+    let private = private.and_then(|name| calls::private_bytes(directory, &name));
+    private.map_or(0, |private| entry.bytes.saturating_sub(private))
+}
+
+/// Finds the files on a disk that are deleted and still open.
+pub(crate) fn deleted(device: u64) -> AllDeleted {
+    let mut open = Vec::new();
+    let mut is_complete = true;
+    for number in calls::processes() {
+        let descriptors = match calls::open_files(number) {
+            Ok(descriptors) => descriptors,
+            Err(error) => {
+                is_complete &= error != Errno::PERM;
+                continue;
+            }
+        };
+        for descriptor in descriptors {
+            let Some(file) = calls::open_file(number, descriptor) else {
+                continue;
+            };
+            let is_file = FileType::from_raw_mode(file.vst_mode) == FileType::RegularFile;
+            if is_file && file.vst_nlink == 0 && u64::from(file.vst_dev) == device {
+                let deleted = Deleted {
+                    process: number.unsigned_abs(),
+                    program: calls::program(number),
+                    bytes: u64::try_from(file.vst_blocks)
+                        .unwrap_or(0)
+                        .saturating_mul(512),
+                };
+                open.push((file.vst_ino, deleted));
+            }
+        }
+    }
+    AllDeleted::new(open, is_complete)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record as the system writes it, with the name at the end.
+    fn record(common: u32, error: u32, kind: u32, flags: u32) -> Vec<u8> {
+        let mut parts = vec![common, 0, calls::MOUNT_STATUS, calls::NAMES, 0, error];
+        let place = 8 + 4 + 4 + 48 + 4 + 8 + 4;
+        parts.extend([place, 5, 7, kind]);
+        parts.extend([1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
+        parts.extend([flags, 99, 0, 1]);
+        let mut record: Vec<u8> = parts.iter().flat_map(|part| part.to_ne_bytes()).collect();
+        record.extend(b"name\0");
+        let length = u32::try_from(record.len() + 4).unwrap();
+        [&length.to_ne_bytes()[..], &record].concat()
+    }
+
+    const COMMON: u32 = calls::ALWAYS | calls::ERROR;
+
+    #[test]
+    fn reads_a_record() {
+        let record = record(COMMON, 0, calls::DIRECTORY, 0);
+        let entry = entry(&record).unwrap().unwrap();
+        assert_eq!(
+            (entry.name, entry.kind, entry.device),
+            (&b"name"[..], Kind::Directory, 7)
+        );
+        assert_eq!((entry.inode, entry.is_mount), (99, true));
+        assert_eq!(entry.born, Some(1_000_000_002));
+        assert_eq!(
+            (entry.modified, entry.changed),
+            (3_000_000_004, 5_000_000_006)
+        );
+    }
+
+    #[test]
+    fn knows_what_is_in_the_cloud() {
+        let cloud = record(COMMON, 0, calls::DIRECTORY, calls::DATALESS);
+        assert_eq!(entry(&cloud).unwrap().unwrap().kind, Kind::CloudDirectory);
+        let file = record(COMMON, 0, 1, calls::DATALESS);
+        assert_eq!(entry(&file).unwrap().unwrap().kind, Kind::File);
+    }
+
+    #[test]
+    fn refuses_a_record_that_makes_no_sense() {
+        let error = record(COMMON, 13, 1, 0);
+        assert_eq!(entry(&error).unwrap().unwrap_err(), Errno::ACCESS);
+        assert!(entry(&record(calls::ERROR, 0, 1, 0)).is_none());
+        let whole = record(COMMON, 0, 1, 0);
+        for length in 0..whole.len() - 5 {
+            assert!(entry(&whole[..length]).is_none(), "{length}");
+        }
+    }
 }

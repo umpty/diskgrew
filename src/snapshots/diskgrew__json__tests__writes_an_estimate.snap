@@ -1,0 +1,109 @@
+---
+source: src/json.rs
+expression: "with(estimated_disk, written)"
+---
+{
+  "account": {
+    "all_processes": false,
+    "deleted": 9000001000,
+    "files": 470000000000,
+    "open": [
+      {
+        "bytes": 5000000000,
+        "process": 812,
+        "program": "postgres"
+      },
+      {
+        "bytes": 2000000000,
+        "process": 9,
+        "program": "evil\u001b[2J"
+      },
+      {
+        "bytes": 1000000000,
+        "process": 10,
+        "program": "tail"
+      },
+      {
+        "bytes": 1000000000,
+        "process": 11,
+        "program": "tail"
+      },
+      {
+        "bytes": 1000,
+        "process": 12,
+        "program": "tail"
+      }
+    ],
+    "rest": 9999999000
+  },
+  "at": "2026-12-27T12:00:00Z",
+  "basis": "file_times",
+  "births_known": true,
+  "changed": {
+    "bytes": 6000000000,
+    "elsewhere": {
+      "bytes": 0,
+      "files": 0
+    },
+    "files": 41,
+    "rows": [
+      {
+        "bytes": 6000000000,
+        "files": 41,
+        "path": "/var/log",
+        "rest": false
+      }
+    ]
+  },
+  "disk": {
+    "free": 11000000000,
+    "size": 500000000000,
+    "used": 489000000000,
+    "whole": false
+  },
+  "new": {
+    "bytes": 51000002000,
+    "elsewhere": {
+      "bytes": 2000,
+      "files": 3
+    },
+    "files": 1215,
+    "rows": [
+      {
+        "bytes": 38000000000,
+        "files": 1204,
+        "path": "/var/lib/docker",
+        "rest": false
+      },
+      {
+        "bytes": 12000000000,
+        "files": 1,
+        "path": "/home/anna/a\nb",
+        "rest": false
+      },
+      {
+        "bytes": 1000000000,
+        "files": 7,
+        "path": "/var",
+        "rest": true
+      }
+    ]
+  },
+  "other_disks": [
+    {
+      "path": "/home"
+    },
+    {
+      "path": "/mnt/x�",
+      "path_hex": "2f6d6e742f78ff"
+    }
+  ],
+  "path": "/",
+  "renamed": {
+    "bytes": 7000,
+    "files": 2
+  },
+  "shared": 3000000000,
+  "since": "2026-12-20T12:00:00Z",
+  "unreadable": []
+}

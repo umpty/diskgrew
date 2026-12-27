@@ -53,6 +53,8 @@ pub(crate) enum NotSaved {
     NoRoom { free: u64, needed: u64 },
     #[error("another run has been saving for too long")]
     Busy,
+    #[error("stopped")]
+    Stopped,
     #[error("the directory for snapshots belongs to another user")]
     NotOurs,
     #[error("{0}")]
@@ -108,8 +110,7 @@ impl Store {
         &self.directory
     }
 
-    /// Finds the snapshots of one path, or all of them.
-    pub(crate) fn list(&self, path: Option<&[u8]>) -> io::Result<Listed> {
+    pub(crate) fn list(&self) -> io::Result<Listed> {
         let mut listed = Listed::default();
         let entries = match self.directory.read_dir() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(listed),
@@ -126,15 +127,11 @@ impl Store {
                 .map_err(Unusable::Unreadable)
                 .and_then(|(bytes, opened)| Ok((bytes, snapshot::read_header(opened)?)));
             match header {
-                Ok((bytes, header)) => {
-                    if path.is_none_or(|path| path == header.path) {
-                        listed.snapshots.push(Saved {
-                            file,
-                            header,
-                            bytes,
-                        });
-                    }
-                }
+                Ok((bytes, header)) => listed.snapshots.push(Saved {
+                    file,
+                    header,
+                    bytes,
+                }),
                 // Another run has just removed it.
                 Err(Unusable::Unreadable(error)) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => listed.unusable.push((file, error)),
@@ -148,8 +145,15 @@ impl Store {
     }
 
     /// Writes a snapshot and removes the ones that are no longer needed. Returns
-    /// the size of the new one.
-    pub(crate) fn save(&self, header: &Header, tree: &Tree, days: usize) -> Result<u64, NotSaved> {
+    /// the size of the new one. While another run saves, it waits, unless it has
+    /// to stop.
+    pub(crate) fn save(
+        &self,
+        header: &Header,
+        tree: &Tree,
+        days: usize,
+        should_stop: &dyn Fn() -> bool,
+    ) -> Result<u64, NotSaved> {
         let content = snapshot::write(header, tree)?;
         let needed = content.len() as u64;
         DirBuilder::new()
@@ -160,7 +164,7 @@ impl Store {
         if directory.metadata()?.uid() != rustix::process::geteuid().as_raw() {
             return Err(NotSaved::NotOurs);
         }
-        lock(&directory)?;
+        lock(&directory, should_stop)?;
         self.clean();
         let space = fstatvfs(directory.as_fd()).map_err(io::Error::from)?;
         let free = space.f_bavail.saturating_mul(space.f_frsize);
@@ -189,7 +193,9 @@ impl Store {
             .open(unfinished)?;
         file.write_all(content)?;
         file.sync_all()?;
-        let name = format!("{}-{:08x}.{ENDING}", header.at, checksum(&header.path));
+        // Two runs can start within the smallest step of the clock.
+        let (path, process) = (checksum(&header.path), std::process::id());
+        let name = format!("{}-{path:08x}-{process}.{ENDING}", header.at);
         std::fs::rename(unfinished, self.directory.join(name))
     }
 
@@ -206,7 +212,7 @@ impl Store {
     }
 
     fn prune(&self, newest: &Header, days: usize) -> io::Result<()> {
-        let snapshots = self.list(None)?.snapshots;
+        let snapshots = self.list()?.snapshots;
         let same = snapshots
             .iter()
             .filter(|saved| saved.header.path == newest.path);
@@ -233,11 +239,12 @@ impl Store {
     }
 }
 
-fn lock(directory: &File) -> Result<(), NotSaved> {
+fn lock(directory: &File, should_stop: &dyn Fn() -> bool) -> Result<(), NotSaved> {
     let start = Instant::now();
     loop {
         match directory.try_lock() {
             Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) if should_stop() => return Err(NotSaved::Stopped),
             Err(TryLockError::WouldBlock) if start.elapsed() < PATIENCE => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -265,14 +272,22 @@ fn surplus(moments: &[Moment], days: usize, zone: &TimeZone) -> Vec<usize> {
 }
 
 /// The snapshot from around a moment.
-pub(crate) fn closest(snapshots: &[Saved], since: Moment, now: Moment) -> Option<&Saved> {
-    let past = snapshots.iter().filter(|saved| saved.header.at < now);
+pub(crate) fn closest<'a>(
+    snapshots: impl Iterator<Item = &'a Saved>,
+    since: Moment,
+    now: Moment,
+) -> Option<&'a Saved> {
+    let past = snapshots.filter(|saved| saved.header.at < now);
     past.min_by_key(|saved| saved.header.at.abs_diff(since))
 }
 
 /// The one to compare with: the closest, when it is off by at most a quarter of
 /// the time since then.
-pub(crate) fn nearest(snapshots: &[Saved], since: Moment, now: Moment) -> Option<&Saved> {
+pub(crate) fn nearest<'a>(
+    snapshots: impl Iterator<Item = &'a Saved>,
+    since: Moment,
+    now: Moment,
+) -> Option<&'a Saved> {
     let most = now.abs_diff(since) / 4;
     closest(snapshots, since, now).filter(|saved| saved.header.at.abs_diff(since) <= most)
 }
@@ -307,6 +322,7 @@ mod tests {
                 inode: 2,
                 birth: Birth(1),
                 files: 0,
+                deleted: 0,
             },
             bytes: 0,
         }
@@ -314,7 +330,7 @@ mod tests {
 
     fn found(snapshots: &[Moment], since: Moment, now: Moment) -> Option<Moment> {
         let snapshots: Vec<Saved> = snapshots.iter().copied().map(saved).collect();
-        nearest(&snapshots, since, now).map(|saved| saved.header.at)
+        nearest(snapshots.iter(), since, now).map(|saved| saved.header.at)
     }
 
     #[test]
@@ -327,6 +343,14 @@ mod tests {
         assert_eq!(found(&[80 * DAY], 93 * DAY, 100 * DAY), None);
         assert_eq!(found(&[], 93 * DAY, 100 * DAY), None);
         assert_eq!(found(&[101 * DAY], 99 * DAY, 100 * DAY), None);
+    }
+
+    #[test]
+    fn a_snapshot_from_the_future_is_no_past() {
+        // The clock was wrong then, or is now.
+        let snapshots = [saved(101 * DAY), saved(50 * DAY)];
+        let closest = closest(snapshots.iter(), 99 * DAY, 100 * DAY);
+        assert_eq!(closest.map(|saved| saved.header.at), Some(50 * DAY));
     }
 
     fn kept(moments: &[Moment], days: usize) -> Vec<Moment> {

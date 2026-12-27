@@ -9,7 +9,7 @@ use rustix::io::Errno;
 
 use crate::estimate::{Age, Clock, Doubt, Numbers, Recent};
 use crate::progress::Progress;
-use crate::system::{Disk, Entry, Lister, open_below};
+use crate::system::{Disk, Entry, Kind, Lister, open_below, shared_bytes};
 use crate::tree::{
     Birth, Directory, File, Index, LARGE, Link, Moment, ROOT, State, Sum, Tree, join,
 };
@@ -36,6 +36,8 @@ pub(crate) enum Reason {
 
 #[derive(Debug, Default)]
 pub(crate) struct Scan {
+    /// The number of the disk.
+    pub(crate) device: u64,
     pub(crate) tree: Tree,
     /// What the times of the files say, for each directory of the tree.
     pub(crate) recent: Vec<Recent>,
@@ -43,6 +45,8 @@ pub(crate) struct Scan {
     pub(crate) ages: Vec<Age>,
     /// Files that kept their content, as far as their times tell.
     pub(crate) renamed: Sum,
+    /// How much of the large new files other files share.
+    pub(crate) shared: u64,
     /// Whether every file that matters has a time of birth.
     pub(crate) has_births: bool,
     pub(crate) problems: Vec<Problem>,
@@ -74,6 +78,8 @@ struct Found {
     here: Recent,
     numbers: Numbers,
     lacks_births: bool,
+    /// The inode, age and shared bytes of large files.
+    sharing: Vec<(u64, Age, u64)>,
 }
 
 #[derive(Default)]
@@ -81,6 +87,7 @@ struct Shared {
     scan: Scan,
     names: Vec<Alias>,
     doubts: Vec<Doubt>,
+    sharing: Vec<(u64, Age, u64)>,
     numbers: Numbers,
     waiting: Vec<(Index, u32)>,
     /// How many threads are reading a directory, which can add to the waiting.
@@ -119,6 +126,7 @@ pub(crate) fn scan(
     if born.is_some_and(|born| born > since) {
         recent.new.bytes = own;
     }
+    shared.scan.device = device(&stat);
     shared.scan.has_births = true;
     shared.scan.recent.push(recent);
     shared.scan.tree.directories.push(Directory {
@@ -213,10 +221,15 @@ impl Pool<'_> {
             return Ok(());
         }
         let result = lister.list(self.disk, directory.as_fd(), path, |entry| {
-            if entry.is_directory {
+            if entry.kind != Kind::File {
                 found.directory(entry, index, self.device, self.clock);
             } else if !entry.is_mount {
                 found.file(entry, index, self.clock);
+                let age = self.clock.age(entry);
+                if entry.can_share && entry.bytes >= LARGE && age != Age::Old {
+                    let bytes = shared_bytes(directory.as_fd(), entry);
+                    found.sharing.push((entry.inode, age, bytes));
+                }
             }
         });
         let others = found.files.len() + found.names.len();
@@ -227,24 +240,24 @@ impl Pool<'_> {
 
 impl Found {
     fn directory(&mut self, entry: &Entry<'_>, parent: Index, device: u64, clock: Clock) {
-        let is_elsewhere = entry.is_mount || entry.device != device;
+        let is_other = entry.is_mount || entry.device != device;
         self.directories.push(Directory {
             parent,
             name: entry.name.into(),
             inode: entry.inode,
             birth: entry.born.into(),
-            own: if is_elsewhere { 0 } else { entry.bytes },
+            own: if is_other { 0 } else { entry.bytes },
             small: Sum::default(),
-            state: if is_elsewhere {
+            state: if is_other {
                 State::Mount
-            } else if entry.is_elsewhere {
+            } else if entry.kind == Kind::CloudDirectory {
                 State::Cloud
             } else {
                 State::Read
             },
         });
         let mut recent = Recent::default();
-        if !is_elsewhere {
+        if !is_other {
             self.numbers.see(entry, clock);
             if clock.age(entry) == Age::New {
                 recent.new.bytes = entry.bytes;
@@ -338,6 +351,7 @@ impl Shared {
         self.names.append(&mut found.names);
         self.doubts.append(&mut found.doubts);
         self.numbers.merge(std::mem::take(&mut found.numbers));
+        self.sharing.append(&mut found.sharing);
         self.scan.has_births &= !std::mem::take(&mut found.lacks_births);
         let here = &mut tree.directories[index as usize];
         here.small = std::mem::take(&mut found.small);
@@ -361,6 +375,7 @@ fn finish(shared: Shared, clock: Clock) -> Scan {
         names,
         doubts,
         numbers,
+        mut sharing,
         ..
     } = shared;
     for name in one_each(names, &scan.tree) {
@@ -402,6 +417,11 @@ fn finish(shared: Shared, clock: Clock) -> Scan {
             scan.renamed += Sum::file(file.bytes);
         }
     }
+    // A file with several names is in the list once for each.
+    sharing.sort_by_key(|&(inode, ..)| inode);
+    sharing.dedup_by_key(|&mut (inode, ..)| inode);
+    sharing.retain(|&(inode, age, _)| numbers.decide(age, inode) == Age::New);
+    scan.shared = sharing.iter().map(|&(.., bytes)| bytes).sum();
     scan.has_births |= clock.is_ordered();
     scan.problems
         .sort_by(|one, other| one.path.cmp(&other.path));
@@ -428,4 +448,118 @@ fn one_each(names: Vec<Alias>, tree: &Tree) -> Vec<Alias> {
         }
     }
     kept.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    use super::*;
+    use crate::place::Place;
+
+    fn pool<'a>(place: &'a Place, progress: &'a Progress) -> Pool<'a> {
+        Pool {
+            root: &place.directory,
+            device: device(&fstat(&place.directory).unwrap()),
+            disk: &place.disk,
+            clock: Clock::new(0, place.disk.births()),
+            progress,
+            shared: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
+    #[test]
+    fn leaves_a_directory_that_was_swapped_alone() {
+        let tree = tempfile::tempdir().unwrap();
+        fs::create_dir(tree.path().join("a")).unwrap();
+        fs::write(tree.path().join("a/file"), "x").unwrap();
+        symlink("a", tree.path().join("link")).unwrap();
+        let place = Place::find(tree.path()).unwrap();
+        let progress = Progress::start(false);
+        let pool = pool(&place, &progress);
+        let inode = fs::metadata(tree.path().join("a")).unwrap().ino();
+        let files = |path: &[u8], inode| {
+            let mut found = Found::default();
+            let result = pool.read(&mut Lister::new(), path, inode, 0, &mut found);
+            assert_eq!(result, Ok(()));
+            found.small.files
+        };
+        assert_eq!(files(b"a", inode), 1);
+        assert_eq!(files(b"a", inode + 1), 0);
+        assert_eq!(files(b"link", inode), 0);
+        assert_eq!(files(b"gone", inode), 0);
+    }
+
+    #[test]
+    fn enters_no_mount_and_nothing_in_the_cloud() {
+        let entry = |kind, is_mount, device| Entry {
+            name: b"name",
+            kind,
+            is_mount,
+            device,
+            inode: 5,
+            names: 2,
+            bytes: 4096,
+            can_share: false,
+            born: Some(10),
+            modified: 10,
+            changed: 10,
+        };
+        let clock = Clock::new(0, crate::system::Births::Claimed);
+        let mut shared = Shared::default();
+        let mut found = Found::default();
+        for (kind, is_mount, device) in [
+            (Kind::Directory, false, 1),
+            (Kind::Directory, true, 1),
+            (Kind::Directory, false, 2),
+            (Kind::CloudDirectory, false, 1),
+        ] {
+            found.directory(&entry(kind, is_mount, device), ROOT, 1, clock);
+        }
+        shared
+            .scan
+            .tree
+            .directories
+            .push(found.directories[0].clone());
+        shared.scan.recent.push(Recent::default());
+        shared.take(ROOT, 0, Vec::new(), Ok(()), &mut found);
+        assert_eq!(shared.waiting, [(1, 1)]);
+        assert_eq!(shared.scan.others, [b"name", b"name"]);
+    }
+
+    #[test]
+    fn stops_where_directories_are_too_deep() {
+        let clock = Clock::new(0, crate::system::Births::Claimed);
+        let mut found = Found::default();
+        let entry = Entry {
+            name: b"name",
+            kind: Kind::Directory,
+            is_mount: false,
+            device: 1,
+            inode: 5,
+            names: 2,
+            bytes: 0,
+            can_share: false,
+            born: None,
+            modified: 10,
+            changed: 10,
+        };
+        found.directory(&entry, ROOT, 1, clock);
+        let mut shared = Shared::default();
+        shared
+            .scan
+            .tree
+            .directories
+            .push(found.directories[0].clone());
+        shared.scan.recent.push(Recent::default());
+        shared.take(ROOT, DEEPEST, b"deep".to_vec(), Ok(()), &mut found);
+        assert_eq!(shared.waiting, []);
+        let problem = Problem {
+            path: b"deep".to_vec(),
+            reason: Reason::TooDeep,
+        };
+        assert_eq!(shared.scan.problems, [problem]);
+    }
 }

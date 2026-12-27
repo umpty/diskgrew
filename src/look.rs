@@ -1,6 +1,5 @@
 //! Examines a disk: what was then, what is now, and what grew in between.
 
-use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
@@ -11,19 +10,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::cli::{Failure, INCOMPLETE, KILLED_BY_SIGNAL, Look, complain};
-use crate::compare::{Comparison, Direction, Past, compare};
+use crate::compare::{Comparison, Direction, History, compare};
 use crate::estimate::{Age, Recent};
 use crate::json;
+use crate::past::{Past, Snapshots};
 use crate::place::Place;
 use crate::progress::Progress;
-use crate::report::{self, Answer, Estimate, Exact, ExactRows, Report};
+use crate::report::{self, Account, Answer, Estimate, Exact, ExactRows, Report, Then};
 use crate::rows::{self, Limits, Rows, choose};
 use crate::scan::{Scan, scan};
-use crate::snapshot::{self, Header};
-use crate::store::{Saved, Store, closest, nearest};
+use crate::snapshot::Header;
+use crate::store::Store;
+use crate::system;
 use crate::text::{escape, size};
 use crate::tree::{Moment, ROOT, Sum, Tree};
-use crate::when::{self, Since, local};
+use crate::when::{self, local};
 
 /// More threads than this slow each other down in the kernel.
 const MOST_THREADS: usize = 8;
@@ -35,14 +36,14 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         Failure::Told
     };
     let place = Place::find(&look.path).map_err(cannot_read)?;
-    let space = place
-        .disk
-        .space(place.directory.as_fd())
-        .map_err(|error| cannot_read(error.into()))?;
     let now = when::now();
     let store = Store::of_user();
-    let snapshots = snapshots(store.as_ref(), &place);
-    let (since, past) = past(look.since, now, &snapshots, &place)?;
+    let snapshots = Snapshots::find(store.as_ref(), &place);
+    let Past {
+        since,
+        state: past,
+        is_what_was_asked,
+    } = snapshots.load(look.since, now, &place)?;
 
     let progress = Progress::start(!look.quiet);
     let processors = std::thread::available_parallelism().map_or(1, usize::from);
@@ -62,12 +63,26 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         complain(&format!("cannot read {path}: {}", report::reason(problem)));
     }
 
+    let space = place
+        .disk
+        .space(place.directory.as_fd())
+        .map_err(|error| cannot_read(error.into()))?;
+    // Only for a whole disk do its files and its numbers have to agree.
+    let account = place.disk.is_whole().then(|| Account {
+        used: space.used,
+        files: scan.tree.total(),
+        deleted: system::deleted(scan.device),
+        then: past.as_ref().map(|(header, _)| Then {
+            used: header.space.used,
+            files: header.files,
+            deleted: header.deleted,
+        }),
+    });
     let comparison = past.as_ref().map(|(_, tree)| compare(tree, &scan.tree));
     let answer = if let (Some(comparison), Some((header, _))) = (&comparison, &past) {
         Answer::Exact(exact(&place, comparison, header, &scan, look))
     } else {
-        let closest = closest(&snapshots, since, now).map(|saved| saved.header.at);
-        Answer::Estimate(estimate(&scan, closest, look))
+        Answer::Estimate(estimate(&scan, snapshots.closest(since, now, &place), look))
     };
     let others = scan.others.iter().map(|path| &path[..]);
     let report = Report {
@@ -76,6 +91,8 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         now,
         since,
         answer,
+        account,
+        shared: scan.shared,
         problems: &scan.problems,
         others: others
             .filter(|path| place.disk.is_worth_naming(path))
@@ -90,6 +107,10 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
     } else {
         write(&report, look)
     };
+    let deleted = report
+        .account
+        .as_ref()
+        .map_or(0, |account| account.deleted.bytes());
     drop(report);
     drop(comparison);
     let header = Header {
@@ -99,69 +120,17 @@ pub(crate) fn look(look: &Look) -> Result<ExitCode, Failure> {
         inode: scan.tree.directories[ROOT as usize].inode,
         birth: scan.tree.directories[ROOT as usize].birth,
         files: scan.tree.total(),
+        deleted,
     };
     // Whoever reads the answer may have seen enough. The snapshot is for the
     // next run.
     let is_saved = look.no_save || save(store.as_ref(), &header, &scan.tree, look)?;
     written?;
-    Ok(if is_complete && is_saved {
+    Ok(if is_complete && is_saved && is_what_was_asked {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(INCOMPLETE)
     })
-}
-
-/// The snapshots of this path on this disk, the newest first.
-fn snapshots(store: Option<&Store>, place: &Place) -> Vec<Saved> {
-    let Some(store) = store else {
-        return Vec::new();
-    };
-    match store.list(Some(place.path())) {
-        Ok(listed) => {
-            let mut snapshots = listed.snapshots;
-            snapshots.retain(|saved| place.is_same(saved.header.inode, saved.header.birth));
-            snapshots
-        }
-        Err(error) => {
-            let directory = escape(store.directory().as_os_str().as_bytes());
-            complain(&format!(
-                "cannot read the snapshots in {directory}: {error}"
-            ));
-            Vec::new()
-        }
-    }
-}
-
-/// The moment to compare with, and the state of then when it was recorded.
-fn past(
-    since: Since,
-    now: Moment,
-    snapshots: &[Saved],
-    place: &Place,
-) -> Result<(Moment, Option<(Header, Tree)>), Failure> {
-    let (asked, found) = match since {
-        Since::At(moment) => (Some(moment), nearest(snapshots, moment, now)),
-        Since::Last => (None, snapshots.iter().find(|saved| saved.header.at < now)),
-    };
-    let loaded = found.map(|saved| {
-        let file = File::open(&saved.file).map_err(snapshot::Unusable::Unreadable);
-        file.and_then(snapshot::read)
-            .map_err(|error| (saved, error))
-    });
-    match (loaded, asked) {
-        (Some(Ok(past)), _) => Ok((past.0.at, Some(past))),
-        (Some(Err((saved, error))), asked) => {
-            let file = escape(saved.file.as_os_str().as_bytes());
-            complain(&format!("cannot use the snapshot {file}: {error}"));
-            Ok((asked.ok_or(Failure::Told)?, None))
-        }
-        (None, Some(moment)) => Ok((moment, None)),
-        (None, None) => {
-            let path = escape(place.path());
-            complain(&format!("there is no snapshot of {path} yet"));
-            Err(Failure::Told)
-        }
-    }
 }
 
 fn write(report: &Report<'_>, look: &Look) -> io::Result<()> {
@@ -186,8 +155,9 @@ fn save(store: Option<&Store>, header: &Header, tree: &Tree, look: &Look) -> Res
         let value = usize::try_from(number).unwrap_or_default();
         signal_hook::flag::register_usize(number, Arc::clone(&signal), value)?;
     }
-    let result = store.save(header, tree, look.keep.into());
-    let signal = u8::try_from(signal.load(Ordering::Relaxed)).unwrap_or_default();
+    let signal = || u8::try_from(signal.load(Ordering::Relaxed)).unwrap_or_default();
+    let result = store.save(header, tree, look.keep.into(), &|| signal() != 0);
+    let signal = signal();
     if signal != 0 {
         return Err(Failure::Signal(KILLED_BY_SIGNAL + signal));
     }
@@ -228,7 +198,7 @@ fn exact(
             .shown
             .iter()
             .map(|row| match comparison.past(row.what, is_new) {
-                Past::Gone(then) if place.has_file(&row.path) => Past::IsSmall(then),
+                History::Gone(then) if place.has_file(&row.path) => History::IsSmall(then),
                 past => past,
             });
         ExactRows {
@@ -280,7 +250,7 @@ fn estimate(scan: &Scan, snapshot: Option<Moment>, look: &Look) -> Estimate {
 /// Writes the snapshots that there are.
 pub(crate) fn list(is_json: bool) -> Result<ExitCode, Failure> {
     let listed = match Store::of_user() {
-        Some(store) => store.list(None).map_err(|error| {
+        Some(store) => store.list().map_err(|error| {
             let directory = escape(store.directory().as_os_str().as_bytes());
             complain(&format!(
                 "cannot read the snapshots in {directory}: {error}"

@@ -67,7 +67,7 @@ pub(crate) enum Direction {
 
 /// What is known about the place of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Past {
+pub(crate) enum History {
     /// With what it takes now.
     New(u64),
     /// With what it took.
@@ -132,24 +132,24 @@ impl Comparison<'_> {
     }
 
     /// `is_new` tells whether a large file of now was made since then.
-    pub(crate) fn past(&self, what: What, is_new: impl Fn(usize) -> bool) -> Past {
+    pub(crate) fn past(&self, what: What, is_new: impl Fn(usize) -> bool) -> History {
         match what {
             What::Directory(index) => {
                 let node = &self.nodes[index as usize];
                 match (node.was_there, node.is_there) {
-                    (false, _) => Past::New(node.whole.now),
-                    (_, false) => Past::Gone(node.whole.then),
-                    _ => Past::Changed(node.whole),
+                    (false, _) => History::New(node.whole.now),
+                    (_, false) => History::Gone(node.whole.then),
+                    _ => History::Changed(node.whole),
                 }
             }
             What::File(index) => {
                 let item = &self.items[index];
                 let change = item.change();
                 match (item.then, item.index) {
-                    (Some(_), Some(_)) => Past::Changed(change),
-                    (Some(then), None) => Past::Gone(then),
-                    (None, Some(index)) if !is_new(index) => Past::WasSmall(change.now),
-                    (None, _) => Past::New(change.now),
+                    (Some(_), Some(_)) => History::Changed(change),
+                    (Some(then), None) => History::Gone(then),
+                    (None, Some(index)) if !is_new(index) => History::WasSmall(change.now),
+                    (None, _) => History::New(change.now),
                 }
             }
         }

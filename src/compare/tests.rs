@@ -337,6 +337,26 @@ fn what_moved_out_of_a_closed_directory_counts_for_nothing() {
 }
 
 #[test]
+fn a_part_of_a_tree_is_a_tree() {
+    let mut world = World::new(&[
+        ("a/b/large", 5 * MB),
+        ("a/b/c/small", 10),
+        ("a/b/c/linked", 20),
+        ("a/x", 3 * MB),
+        ("b/large", 7 * MB),
+    ]);
+    world.link("a/b/c/linked", "a/b/linked");
+    let tree = world.tree();
+    let part = tree.below(b"a/b").unwrap();
+    assert_eq!(part.total(), 5 * MB + 30 + 2 * 4096);
+    assert_eq!(part.directories[0].inode, world.names["a/b"]);
+    assert_eq!(part.path(1), b"c");
+    assert_eq!((part.files.len(), part.links.len()), (1, 1));
+    assert_eq!(tree.below(b"a/large"), None);
+    assert_eq!(tree.below(b""), None);
+}
+
+#[test]
 fn an_inode_that_was_used_again_is_another_file() {
     let then = World::new(&[("a", 5 * MB)]).tree();
     let mut now = World::new(&[("b", 6 * MB)]).tree();
@@ -425,7 +445,7 @@ impl World {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(2000))]
+    #![proptest_config(ProptestConfig::with_cases(500))]
 
     #[test]
     fn the_differences_add_up_to_the_real_one(

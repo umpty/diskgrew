@@ -7,7 +7,7 @@ use std::path::Path;
 use rustix::fs::{AtFlags, FileType, RawDir, StatxFlags, StatxTimestamp, fstatvfs, statx};
 use rustix::io::{Errno, Result};
 
-use super::{Births, Entry, Space, moment};
+use super::{AllDeleted, Births, Deleted, Entry, Kind, Space, moment};
 use crate::tree::{Moment, join};
 
 const MOUNTS: &str = "/proc/self/mountinfo";
@@ -239,13 +239,16 @@ impl Lister {
             let has_birth = stat.stx_mask & StatxFlags::BTIME.bits() != 0;
             show(&Entry {
                 name,
-                is_directory: FileType::from_raw_mode(stat.stx_mode.into()) == FileType::Directory,
+                kind: match FileType::from_raw_mode(stat.stx_mode.into()) {
+                    FileType::Directory => Kind::Directory,
+                    _ => Kind::File,
+                },
                 is_mount: has_mounts && disk.below.contains_key(&join(path, name)),
-                is_elsewhere: false,
                 device: rustix::fs::makedev(stat.stx_dev_major, stat.stx_dev_minor),
                 inode: stat.stx_ino,
                 names: stat.stx_nlink,
                 bytes: stat.stx_blocks.saturating_mul(512),
+                can_share: false,
                 born: has_birth.then(|| time(&stat.stx_btime)),
                 modified: time(&stat.stx_mtime),
                 changed: time(&stat.stx_ctime),
@@ -257,6 +260,112 @@ impl Lister {
 
 fn time(time: &StatxTimestamp) -> Moment {
     moment(time.tv_sec, time.tv_nsec.into())
+}
+
+/// How much of a file other files share. Linux tells it only extent by extent.
+pub(crate) fn shared_bytes(_directory: BorrowedFd<'_>, _entry: &Entry<'_>) -> u64 {
+    0
+}
+
+/// Finds the files on a disk that are deleted and still open.
+pub(crate) fn deleted(device: u64) -> AllDeleted {
+    let mut open = Vec::new();
+    let mut is_complete = true;
+    let mut layers = HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return AllDeleted::default();
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(process) = name.to_str().and_then(|name| name.parse().ok()) else {
+            continue;
+        };
+        let home = entry.path();
+        let descriptors = match std::fs::read_dir(home.join("fd")) {
+            Ok(descriptors) => descriptors,
+            Err(error) => {
+                // A process that has just ended has nothing open.
+                is_complete &= error.kind() != std::io::ErrorKind::PermissionDenied;
+                continue;
+            }
+        };
+        for descriptor in descriptors.flatten() {
+            let path = descriptor.path();
+            let target = std::fs::read_link(&path).unwrap_or_default();
+            if !target.as_os_str().as_bytes().ends_with(b" (deleted)") {
+                continue;
+            }
+            let Ok(file) = rustix::fs::stat(&path) else {
+                continue;
+            };
+            let is_file = FileType::from_raw_mode(file.st_mode) == FileType::RegularFile;
+            if !is_file || file.st_nlink != 0 {
+                continue;
+            }
+            let is_here = file.st_dev == device
+                || *layers
+                    .entry(file.st_dev)
+                    .or_insert_with(|| lies_on(&home, file.st_dev, device))
+                    && is_written(&home, &descriptor.file_name());
+            if is_here {
+                let program = std::fs::read(home.join("comm")).unwrap_or_default();
+                let program = program.strip_suffix(b"\n").unwrap_or(&program).to_vec();
+                let bytes = u64::try_from(file.st_blocks)
+                    .unwrap_or(0)
+                    .saturating_mul(512);
+                // The inodes of two containers can be the same.
+                let key = file.st_ino ^ file.st_dev.rotate_left(32);
+                open.push((
+                    key,
+                    Deleted {
+                        process,
+                        program,
+                        bytes,
+                    },
+                ));
+            }
+        }
+    }
+    AllDeleted::new(open, is_complete)
+}
+
+/// Whether what a container writes to its file system with this number ends up
+/// on the disk.
+fn lies_on(process: &Path, layers: u64, device: u64) -> bool {
+    let table = std::fs::read(process.join("mountinfo")).unwrap_or_default();
+    upper(&table, layers).is_some_and(|upper| {
+        rustix::fs::stat(std::ffi::OsStr::from_bytes(&upper))
+            .is_ok_and(|upper| upper.st_dev == device)
+    })
+}
+
+/// The directory that takes the changes to an overlay.
+fn upper(table: &[u8], layers: u64) -> Option<Vec<u8>> {
+    let number = format!(
+        "{}:{}",
+        rustix::fs::major(layers),
+        rustix::fs::minor(layers)
+    );
+    let line = table
+        .split(|&byte| byte == b'\n')
+        .find(|line| line.split(|&byte| byte == b' ').nth(2) == Some(number.as_bytes()))?;
+    let options = line.rsplit(|&byte| byte == b' ').next()?;
+    let mut options = options.split(|&byte| byte == b',');
+    options
+        .find_map(|option| option.strip_prefix(b"upperdir="))
+        .map(unescape)
+}
+
+/// Whether a file is open for writing. In a container only such a file is surely
+/// not one of its image, which stays on the disk whatever the container deletes.
+fn is_written(process: &Path, descriptor: &std::ffi::OsStr) -> bool {
+    const ACCESS: u32 = 0o3;
+    let about =
+        std::fs::read_to_string(process.join("fdinfo").join(descriptor)).unwrap_or_default();
+    let flags = about.lines().find_map(|line| line.strip_prefix("flags:"));
+    flags
+        .and_then(|flags| u32::from_str_radix(flags.trim(), 8).ok())
+        .is_some_and(|flags| flags & ACCESS != 0)
 }
 
 #[cfg(test)]
@@ -287,6 +396,18 @@ broken line
         let home = disk(b"/home");
         assert_eq!(home.below.keys().collect::<Vec<_>>(), [b"a b\\"]);
         assert!(disk(b"/pro").below.is_empty());
+    }
+
+    #[test]
+    fn finds_where_a_container_writes() {
+        let table = b"1 0 0:52 / / rw - overlay overlay rw,lowerdir=/a,upperdir=/var/x\\040y/diff,workdir=/w\n\
+2 1 0:53 / /proc rw - proc proc rw\n";
+        assert_eq!(
+            upper(table, rustix::fs::makedev(0, 52)).unwrap(),
+            b"/var/x y/diff"
+        );
+        assert_eq!(upper(table, rustix::fs::makedev(0, 53)), None);
+        assert_eq!(upper(table, rustix::fs::makedev(0, 5)), None);
     }
 
     #[test]
