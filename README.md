@@ -4,8 +4,6 @@
 
 Shows what grew on a disk since last week, also on the first run.
 
-Not released yet.
-
 ## Install and update
 
 ```sh
