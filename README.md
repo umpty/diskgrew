@@ -105,7 +105,7 @@ To have a snapshot of every day, add a line like this to the crontab of root, wi
 
 ### Speed
 
-On a worker of GitHub with 4 processors, 1,000,000 files in 50,000 directories take 0.8 seconds when the system has them in memory, with 23 MB of memory. The snapshot is 0.8 MB. On a macOS worker 200,000 files take 1.1 seconds. When nothing is in memory the disk decides: the 64 GB of files of that worker took a minute and a half the first time, and the 218 GB of a macOS worker just under a minute.
+A million files take about a second to read when the system has them in memory, with about 25 MB of memory. Otherwise the disk decides, and a first run can take minutes.
 
 ## Development
 
